@@ -220,7 +220,6 @@ def mat_kernel(mol, mocoef, moene, moval, gradmo, fxc, alpha, weights, nocc, nvi
         mat_cp = Addfxc_mat_cp(mat_cp, moene, moval, gradmo, nocc, nvir, fxc, weights, iajb=True)
         # return the upper triangle to square matrix
         mat_cp = triu2squa(mat_cp, nocc * nvir)
-        np.save('mat_cp.npy', mat_cp.reshape(nocc, nvir, nocc, nvir))
         # Inverse of coupled-perturbed M matrix
         mat_cp=np.linalg.pinv(mat_cp)
         # Hardness M matrix mat_eta_jb
@@ -915,9 +914,6 @@ def condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename,
         # --------- LDA for GGA --------- #
         fxc = eval_fxc(rho, sigma, exchange, correlation, dft_type)[:,0,0]
         eta_xx, mat_cp, mat_ff, mat_eta_ff, mat_eta_jb = mat_kernel(mol, mocoef, moene, moval, None, fxc, alpha, weights, nocc, nvir, degh, degl)
-
-    np.save('mat_eta_jb.npy', mat_eta_jb)
-    np.save('mat_eta_ff.npy', mat_eta_ff)
     # Atomic overlap matrix
     aom, ffaom = getAOM(mol.natm, nocc, nvir, moval, weights, wgt, degh, degl)
     # Atom-condensed linear response matrix

@@ -1,8 +1,10 @@
 import numpy as np
 from pyscf import scf,gto,dft
 import h5py
-import ACDFT
+import sys
+sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
 import ACDFT3
+import ACDFT
 
 mol = gto.M(
     atom = '''

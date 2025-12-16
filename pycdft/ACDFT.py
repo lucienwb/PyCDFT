@@ -212,7 +212,7 @@ def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
         mm = pjkl[:, j_start:j_end, :, :][...]
         cc = mocoef[j_start:j_end, :]
         pqkl[...] += np.einsum('jq, pjkl->pqkl', cc, mm)
-    del chkf['pjkl']
+    # del chkf['pjkl']
 
     if stype == 'ab':
         mocoef = mocoef_x[1]
@@ -225,7 +225,7 @@ def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
         mm = pqkl[:, :, k_start:k_end, :][...]
         cc = mocoef[k_start:k_end, :]
         pqrl[...] += np.einsum('kr, pqkl->pqrl', cc, mm)
-    del chkf['pqkl']
+    # del chkf['pqkl']
 
     # Step 4: l -> s
     if stype == 'a':
@@ -242,7 +242,7 @@ def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
         mm = pqrl[:, :, :, l_start:l_end][...]
         cc = mocoef[l_start:l_end, :]
         pqrs[...] += np.einsum('ls, pqrl->pqrs', cc, mm)
-    del chkf['pqrl']
+    # del chkf['pqrl']
 
     chkf.close()
     return 0
