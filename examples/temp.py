@@ -2,7 +2,8 @@ import numpy as np
 from pyscf import scf,gto,dft
 import h5py
 import sys
-sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
+# sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
+sys.path.insert(1, '/home/binn/Github/PyCDFT/pycdft')
 import acdft3
 import acdft
 

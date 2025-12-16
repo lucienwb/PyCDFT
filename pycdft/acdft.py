@@ -1135,75 +1135,145 @@ def cdft_kernel(erifile, wfntyp):
 
     return lrf, ff, eta
 
-def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlation, dft_type, alpha
-
-    # init chk file
-    erifile = filename[:-4]+".h5"
-    chkf = h5py.File(erifile, 'w', driver="mpio", comm=comm)
+def wfn_info(erifile, mf, dfa, part):
 
     if rank == 0:
         wfntyp = check_wfn_type(mf)
+
         if wfntyp == 'R':
             moene_a = mf.mo_energy
             moene_b = None
             mocoef_a = mf.mo_coeff
             mocoef_b = None
-            nocc_a = np.count_nonzero(mf.mo_occ == 2.)
-            nocc_b = None
-            nvir_a = np.count_nonzero(mf.mo_occ == 0.)
-            nvir_b = None
+            moocc_a = mf.mo_occ
+            moocc_b = None
+            nocc_a = np.count_nonzero(moocc_a == 2.0)
+            nvir_a = np.count_nonzero(moocc_a == 0.0)
+            nocc_b = nvir_b = None
             degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
             degocc_b = degvir_b = None
-            # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
-            fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
+            fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin="unpolarized")
+
         elif wfntyp == 'U':
             moene_a, moene_b = mf.mo_energy
             mocoef_a, mocoef_b = mf.mo_coeff
-            nocc_a = np.count_nonzero(mf.mo_occ[0] == 1.)
-            nvir_a = np.count_nonzero(mf.mo_occ[0] == 0.)
-            nocc_b = np.count_nonzero(mf.mo_occ[1] == 1.)
-            nvir_b = np.count_nonzero(mf.mo_occ[1] == 0.)
+            moocc_a, moocc_b = mf.mo_occ
+            nocc_a = np.count_nonzero(moocc_a == 1.0)
+            nvir_a = np.count_nonzero(moocc_a == 0.0)
+            nocc_b = np.count_nonzero(moocc_b == 1.0)
+            nvir_b = np.count_nonzero(moocc_b == 0.0)
             degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
             degocc_b, degvir_b = get_degeneracy(moene_b, nocc_b, nvir_b)
-            # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
-            fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
-        elif wfntyp == "RO":
-            raise NotImplementedError('CDFT evaluation for RO type wavefunction is not implemented yet!')
+            fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin="polarized")
+
+        elif wfntyp == 'RO':
+            raise NotImplementedError("CDFT evaluation for RO wavefunction not implemented")
         else:
-            raise TypeError('Unknown type of input wavefunction besides R, U, RO!')
+            raise TypeError("Unknown wavefunction type")
+
         coords = mf.grids.coords
         weights = mf.grids.weights
+        aoval = dft.numint.eval_ao(mf.mol, coords)
         wgt = aim.get_aimweights(mf, part)
-        # broadcast coords to all processes
-        comm.Bcast(coords, root=0)
+        geom = mf.mol.atom_coords()
+        atoms = mf.mol.atom_charges()
 
-    chkf.create_dataset('mol_geom', data=mf.mol.atom_coords(), dtype=np.float64, chunks=True)
-    chkf.create_dataset('mol_atoms', data=mf.mol.atom_charges(), dtype=np.int32, chunks=True)
-    # #chkf.create_dataset('mol_basis', data=np.array(mf.mol._basis), dtype=h5py.special_dtype(vlen=str), chunks=True)
-    # for atom, bas in mf.mol._basis.items():
-    #     chkf[f'mol_basis_{atom}'] = np.array(bas, dtype=object)
-    chkf.create_dataset('mol_wfntyp', data=wfntyp, dtype=h5py.special_dtype(vlen=str))
-    chkf.create_dataset('mol_aoval', data=dft.numint.eval_ao(mf.mol, coords), dtype=np.float64, chunks=True)
-    chkf.create_dataset('mol_mocoef_a', data=mocoef_a, dtype=np.float64, chunks=True)
-    chkf.create_dataset('dfa_coords', data=coords, dtype=np.float64, chunks=True)
-    chkf.create_dataset('dfa_weights', data=weights, dtype=np.float64, chunks=True)
-    chkf.create_dataset('dfa_exc', data=dfa[0] if dfa[1] is None else [dfa[0], dfa[1]], dtype=h5py.special_dtype(vlen=str))
-    chkf.create_dataset('dfa_type', data=dfa[2], dtype=h5py.special_dtype(vlen=str))
-    chkf.create_dataset('dfa_exx', data=dfa[3], dtype=np.float64)
-    chkf.create_dataset('aim_weights', data=wgt, dtype=np.float64, chunks=True)
-    chkf.create_dataset('cdft_moene_a', data=np.array(moene_a), dtype=np.float64, chunks=True)
-    chkf.create_dataset('cdft_moocc_a', data=nocc_a, dtype=np.float64)
-    chkf.create_dataset('cdft_movir_a', data=nvir_a, dtype=np.float64)
-    chkf.create_dataset('cdft_degocc_a', data=np.array(degocc_a), dtype=np.float64, chunks=True)
-    chkf.create_dataset('cdft_degvir_a', data=np.array(degvir_a), dtype=np.float64, chunks=True)
-    if degocc_b is not None:
-        chkf.create_dataset('mol_mocoef_b', data=mocoef_b, dtype=np.float64, chunks=True)
-        chkf.create_dataset('cdft_moene_b', data=np.array(moene_b), dtype=np.float64, chunks=True)
-        chkf.create_dataset('cdft_moocc_b', data=nocc_b, dtype=np.float64)
-        chkf.create_dataset('cdft_movir_b', data=nvir_b, dtype=np.float64)
-        chkf.create_dataset('cdft_degocc_b', data=np.array(degocc_b), dtype=np.float64, chunks=True)
-        chkf.create_dataset('cdft_degvir_b', data=np.array(degvir_b), dtype=np.float64, chunks=True)
+        data = dict(
+            wfntyp=wfntyp,
+            geom=geom,
+            atoms=atoms,
+            aoval=aoval,
+            moene_a=moene_a,
+            moene_b=moene_b,
+            mocoef_a=mocoef_a,
+            mocoef_b=mocoef_b,
+            moocc_a=moocc_a,
+            moocc_b=moocc_b,
+            nocc_a=nocc_a,
+            nocc_b=nocc_b,
+            nvir_a=nvir_a,
+            nvir_b=nvir_b,
+            degocc_a=degocc_a,
+            degocc_b=degocc_b,
+            degvir_a=degvir_a,
+            degvir_b=degvir_b,
+            coords=coords,
+            weights=weights,
+            fxc=fxc,
+            wgt=wgt,
+        )
+    else:
+        data = None
+
+    data = comm.bcast(data, root=0)
+
+    chkf = h5py.File(erifile, "a", driver="mpio", comm=comm)
+
+    str_dtype = h5py.string_dtype(encoding="utf-8", length=2)
+
+    # --- molecular info ---
+    mocoef = (data["mocoef_a"] if data["mocoef_b"] is None else np.array([data["mocoef_a"], data["mocoef_b"]]))
+    moene = (data["moene_a"] if data["moene_b"] is None else np.array([data["moene_a"], data["moene_b"]]))
+    moocc = (data["moocc_a"] if data["moocc_b"] is None else np.array([data["moocc_a"], data["moocc_b"]]))
+    nocc = (data["nocc_a"] if data["nocc_b"] is None else np.array([data["nocc_a"], data["nocc_b"]]))
+    nvir = (data["nvir_a"] if data["nvir_b"] is None else np.array([data["nvir_a"], data["nvir_b"]]))
+    degocc = (data["degocc_a"] if data["degocc_b"] is None else np.array([data["degocc_a"], data["degocc_b"]]))
+    degvir = (data["degvir_a"] if data["degvir_b"] is None else np.array([data["degvir_a"], data["degvir_b"]]))
+
+    d_geom = chkf.create_dataset("mol_geom", shape=data["geom"].shape, dtype=np.float64)
+    d_atoms = chkf.create_dataset("mol_atoms", shape=data["atoms"].shape, dtype=np.int32)
+    d_wfntyp = chkf.create_dataset("mol_wfntyp", shape=(), dtype=str_dtype)
+    d_aoval = chkf.create_dataset("mol_aoval", shape=data["aoval"].shape, dtype=np.float64)
+    d_coords = chkf.create_dataset("dfa_coords", shape=data["coords"].shape, dtype=np.float64)
+    d_weights = chkf.create_dataset("dfa_weights", shape=data["weights"].shape, dtype=np.float64)
+    d_xc = chkf.create_dataset("dfa_xc", shape=() if dfa[1] is None else (2,), dtype=str_dtype)
+    d_type = chkf.create_dataset("dfa_type", shape=(), dtype=str_dtype)
+    d_xx = chkf.create_dataset("dfa_xx", shape=(), dtype=np.float64)
+    d_fxc = chkf.create_dataset("dfa_fxc", shape=data["fxc"].shape, dtype=np.float64)
+    d_wgt = chkf.create_dataset("aim_weights", shape=data["wgt"].shape, dtype=np.float64)
+    d_mocoef = chkf.create_dataset("mol_mocoef", shape=mocoef.shape, dtype=np.float64)
+    d_moene = chkf.create_dataset("cdft_moene", shape=moene.shape, dtype=np.float64)
+    d_moocc = chkf.create_dataset("cdft_moocc", shape=moocc.shape, dtype=np.float64)
+    d_nocc = chkf.create_dataset("cdft_nocc", shape=np.shape(nocc), dtype=np.int32)
+    d_nvir = chkf.create_dataset("cdft_nvir", shape=np.shape(nvir), dtype=np.int32)
+    d_degocc = chkf.create_dataset("cdft_degocc", shape=degocc.shape, dtype=np.float64)
+    d_degvir = chkf.create_dataset("cdft_degvir", shape=degvir.shape, dtype=np.float64)
+
+    if rank == 0:
+        d_geom[...] = data["geom"]
+        d_atoms[...] = data["atoms"]
+        d_wfntyp[()] = data["wfntyp"]
+        d_aoval[...] = data["aoval"]
+        d_mocoef[...] = mocoef
+        d_coords[...] = data["coords"]
+        d_weights[...] = data["weights"]
+        d_xc[...] = dfa[0] if dfa[1] is None else [dfa[0], dfa[1]]
+        d_type[()] = dfa[2]
+        d_xx[()] = dfa[3]
+        d_fxc[...] = data["fxc"]
+        d_wgt[...] = data["wgt"]
+        d_moene[...] = moene
+        d_moocc[...] = moocc
+        d_nocc[...] = nocc
+        d_nvir[...] = nvir
+        d_degocc[...] = degocc
+        d_degvir[...] = degvir
+
+    comm.Barrier()
     chkf.close()
+
+    return 0
+
+def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlation, dft_type, alpha
+
+    # init chk file
+    erifile = filename[:-4]+".h5"
+    chkf = h5py.File(erifile, 'w', driver="mpio", comm=comm)
+    chkf.close()
+
+    wfn_info(erifile, mf, dfa, part)
+    
+
     # compute matrices
     print("Starting to compute CDFT matrices...")
     cdmft_kernel(mf.mol, coords, weights, wgt, fxc, dfa[3], erifile,
