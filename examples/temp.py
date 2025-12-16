@@ -3,8 +3,8 @@ from pyscf import scf,gto,dft
 import h5py
 import sys
 sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
-import ACDFT3
-import ACDFT
+import acdft3
+import acdft
 
 mol = gto.M(
     atom = '''
@@ -12,20 +12,20 @@ mol = gto.M(
         # O    0.00000000    0.00000000    0.11767600
         # H    0.00000000    0.76026300   -0.47070300
         # H    0.00000000   -0.76026300   -0.47070300
-        # # HF
-        # F   0.00000000    0.00000000    0.09223100
-        # H   0.00000000    0.00000000   -0.83008100
+        # HF
+        F   0.00000000    0.00000000    0.09223100
+        H   0.00000000    0.00000000   -0.83008100
         # # NH3
         # N    0.00000000    0.00000000    0.11542300
         # H    0.00000000    0.93793500   -0.26932000
         # H   -0.81227500   -0.46896700   -0.26932000
         # H    0.81227500   -0.46896700   -0.26932000
-        # CH4
-        C    0.00000000    0.00000000    0.00000000
-        H    0.62833800    0.62833800    0.62833800
-        H   -0.62833800   -0.62833800    0.62833800
-        H   -0.62833800    0.62833800   -0.62833800
-        H    0.62833800   -0.62833800   -0.62833800
+        # # CH4
+        # C    0.00000000    0.00000000    0.00000000
+        # H    0.62833800    0.62833800    0.62833800
+        # H   -0.62833800   -0.62833800    0.62833800
+        # H   -0.62833800    0.62833800   -0.62833800
+        # H    0.62833800   -0.62833800   -0.62833800
         # # C2H2
         # C    0.00000000    0.00000000    0.59801200
         # H    0.00000000    0.00000000    1.65960400
@@ -83,9 +83,9 @@ mf.kernel()
 dfa = ['HYB_GGA_XC_B3LYP3' , None, 'GGA', 0.2]
 filename = 'molecule.out'
 
-# ACDFT3.eval_acdft(mol, mf, dfa[2], dfa[0], dfa[1], dfa[3], filename, aim='MBIS')
+# acdft3.eval_acdft(mol, mf, dfa[2], dfa[0], dfa[1], dfa[3], filename, part='MBIS')
 
-ret = ACDFT.eval_acdft(mf, dfa, filename, aim='MBIS')
+ret = acdft.eval_acdft(mf, dfa, filename, part='MBIS')
 
 with h5py.File('molecule.h5', 'r') as f:
     print(f['cdft_eta'][:5, :5])

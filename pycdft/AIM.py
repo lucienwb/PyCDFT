@@ -148,12 +148,12 @@ def MinBasIterStock(mf, dm=None):
         wgt[:,iatom] = at_weight
     return wgt
 
-def get_aimweights(mf, aim):
-    if aim == "Hirshfeld":
+def get_aimweights(mf, part):
+    if part == "Hirshfeld":
         wgt = Hirshfeld(mf)
-    if aim == "MBIS":
+    if part == "MBIS":
         wgt = MinBasIterStock(mf)
-    if aim == "AVH":
+    if part == "AVH":
         raise NotImplementedError("AVH not implemented yet!")
         data = np.load("avh_"+filename[:-4]+".npz") # e.g. avh_H2O.npz
         wgt = np.array(data["atweights"]).T

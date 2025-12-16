@@ -2,7 +2,7 @@ from pyscf import scf,gto,dft,ao2mo
 from scipy.interpolate import CubicSpline
 from numba import njit, prange
 import numpy as np
-import AIM
+import aim
 
 atomspin = {
     "H"  : 1, "He" : 0, "Li" : 1, "Be" : 0, "B"  : 1,
@@ -307,7 +307,7 @@ def get_bop(mol, mf, aom):
 
     return bom_hbt, bom_fuz, bop_hbt, bop_fuz
 
-def eval_fmobop(mol, mf, filename, aim="Hirshfeld"):
+def eval_fmobop(mol, mf, filename, part="Hirshfeld"):
     nmo = mol.nao_nr()
 
     # # remove the error points in pyscf grids
@@ -316,11 +316,12 @@ def eval_fmobop(mol, mf, filename, aim="Hirshfeld"):
     # mf.grids.weights = np.delete(mf.grids.weights, errpts, axis=0)
 
 
-    if aim == "Hirshfeld":
-        wgt = AIM.Hirshfeld(mf)
-    if aim == "MBIS":
-        wgt = AIM.MinBasIterStock(mf)
-    if aim == "AVH":
+    if part == "Hirshfeld":
+        wgt = aim.Hirshfeld(mf)
+    if part == "MBIS":
+        wgt = aim.MinBasIterStock(mf)
+    if part == "AVH":
+        raise NotImplementedError("AVH partitioning requires precomputed atomic weights saved in 'avh_<molecule>.npz' file.")
         data = np.load("avh_"+filename[:-4]+".npz") # e.g. avh_H2O.npz
         wgt = np.array(data["atweights_cation"]).T
         mf.grids.coords = data['points']

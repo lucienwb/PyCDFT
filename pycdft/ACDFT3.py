@@ -3,8 +3,8 @@ from scipy.linalg import pinv
 from numba import njit, prange
 import numpy as np
 import pylibxc
-import ACDMFT
-import AIM
+import acdmft
+import aim
 
 
 def gen_2dgrids(x1, y1, x2, y2, zshift=0, zmax=2, nxy=60, nz=60, extend=True):
@@ -207,7 +207,7 @@ def mat_kernel(mol, mocoef, moene, moval, gradmo, fxc, alpha, weights, nocc, nvi
         # Inverse of coupled-perturbed M matrix
         mat_cp=np.linalg.pinv(mat_cp)
         # Fukui matrix (with averaging) and exact exchange contribution to eta
-        fmat = ACDMFT.fukui_matrix(mat_cp, mat_ff, nocc, nvir, degh, degl)
+        fmat = acdmft.fukui_matrix(mat_cp, mat_ff, nocc, nvir, degh, degl)
         eta_xx = eta_kxx(fmat, k_xx)
         eta_xx = eta_xx.tolist()
         eta_xx.append(fmat)
@@ -225,7 +225,7 @@ def mat_kernel(mol, mocoef, moene, moval, gradmo, fxc, alpha, weights, nocc, nvi
         # Hardness M matrix mat_eta_jb
         mat_eta_jb = mat_ff / 4
         # Fukui matrix
-        fmat = ACDMFT.fukui_matrix(mat_cp, mat_ff, nocc, nvir, degh, degl)
+        fmat = acdmft.fukui_matrix(mat_cp, mat_ff, nocc, nvir, degh, degl)
         eta_xx = [0.0, 0.0, fmat]
     return eta_xx, mat_cp, mat_ff, mat_eta_ff, mat_eta_jb
 
@@ -866,7 +866,7 @@ def cdft_eda(mol, myrks, nocc, nvir, eta, mat_cp, mat_ff, degh, degl, coords2, w
         f.write('\n')
 ##### End: Grid-based ACDFT for energetic study #####
 
-def condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename, aim):
+def condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename, part):
     coords = myrks.grids.coords
     weights = myrks.grids.weights
     moene = myrks.mo_energy
@@ -879,11 +879,11 @@ def condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename,
     mocoef = myrks.mo_coeff 
     dm = myrks.make_rdm1()
     
-    if aim == "Hirshfeld":
-        wgt = AIM.Hirshfeld(myrks)
-    if aim == "MBIS":
-        wgt = AIM.MinBasIterStock(myrks)
-    if aim == "AVH":
+    if part == "Hirshfeld":
+        wgt = aim.Hirshfeld(myrks)
+    if part == "MBIS":
+        wgt = aim.MinBasIterStock(myrks)
+    if part == "AVH":
         data = np.load("avh_"+filename[:-4]+".npz") # e.g. avh_H2O.npz
         wgt = np.array(data["atweights"]).T
         coords = data['points']
@@ -938,19 +938,19 @@ def condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename,
 
     return nocc, nvir, eta, moval, rho, aom, mat_cp, mat_ff, degh, degl
 
-def eval_acdft(mol, myrks, dft_type, exchange, correlation, alpha, filename, aim="Hirshfeld", coords2 = None, weights2 = None):
+def eval_acdft(mol, myrks, dft_type, exchange, correlation, alpha, filename, part="Hirshfeld", coords2 = None, weights2 = None):
     
     print("ACDFT calculation with filename:", filename)
     print("ACDFT performing traditional CDFT computation...")
-    nocc, nvir, eta, _, _, aomfull, mat_cp, mat_ff, degh, degl = condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename, aim)
+    nocc, nvir, eta, _, _, aomfull, mat_cp, mat_ff, degh, degl = condensed_cdft(mol, myrks, dft_type, exchange, correlation, alpha, filename, part)
 
     print("ACDFT performing CDMFT computation...")
-    ACDMFT.append_head_cdmft(filename)
+    acdmft.append_head_cdmft(filename)
     print("CDMFT computation under FMO/IPA approximation... passed")
 
     print("CDMFT computation with analytical precision...")
-    cfmat, mayer1 = ACDMFT.cdmft_kernel(mol, myrks, mat_cp, mat_ff, aomfull, nocc, nvir, degh, degl)
-    ACDMFT.append_cdmft(filename, mol.natm, cfmat, mayer1)
+    cfmat, mayer1 = acdmft.cdmft_kernel(mol, myrks, mat_cp, mat_ff, aomfull, nocc, nvir, degh, degl)
+    acdmft.append_cdmft(filename, mol.natm, cfmat, mayer1)
 
     if coords2 is not None and weights2 is not None:
         print("performing numerical CDFT functional expansion on grid2 (CDFT-EDA)...")

@@ -7,7 +7,12 @@ from pyscf import scf,gto,dft
 from numba import njit, prange
 import numpy as np
 import pylibxc
-import AIM
+import aim
+import parallel
+
+comm = MPI.COMM_WORLD
+rank = comm.Get_rank()
+size = comm.Get_size()
 
 def check_wfn_type(mf):
     moocc = mf.mo_occ
@@ -180,12 +185,14 @@ def mat_aom(erifile, natm, nocc, nvir, moval, weights, wgt, degocc, degvir, spin
     return 0
 
 def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
-    if stype == 'a' or stype == 'b':
+    if stype == 'aa' or stype == 'bb':
         nmo = mocoef_x.shape[1]
         mocoef = mocoef_x
     elif stype == 'ab':
         nmo = mocoef_x[0].shape[1]
         mocoef = mocoef_x[0]
+    else:
+        raise ValueError("Invalid stype. Must be 'a', 'b', or 'ab'.")
     # Default memory limit
     # memory_limit = 10000  # MB
     dtype_size = 8  # float64
@@ -228,9 +235,9 @@ def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
     # del chkf['pqkl']
 
     # Step 4: l -> s
-    if stype == 'a':
+    if stype == 'aa':
         pqrs = chkf.create_dataset('pqrs_aa', (nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True, compression="gzip", compression_opts=9)
-    elif stype == 'b':
+    elif stype == 'bb':
         pqrs = chkf.create_dataset('pqrs_bb', (nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True, compression="gzip", compression_opts=9)
     elif stype == 'ab':
         pqrs = chkf.create_dataset('pqrs_ab', (nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True, compression="gzip", compression_opts=9)
@@ -247,13 +254,17 @@ def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
     chkf.close()
     return 0
 
-def ao2mo(erifile, mocoef_a, mocoef_b, memory_limit):
-    if mocoef_b is None:
-        ao2mo_ofc(erifile, mocoef_a, stype='a', memory_limit=memory_limit)
+def ao2mo(erifile, mocoef_a, mocoef_b, memory_limit, mpi=True):
+    if mpi is True:
+        parallel.ao2mo_mpi(erifile, mocoef_a, mocoef_a, stype='aa', memory_limit=memory_limit)
+        if mocoef_b is not None:
+            parallel.ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype='ab', memory_limit=memory_limit)
+            parallel.ao2mo_mpi(erifile, mocoef_b, mocoef_b, stype='bb', memory_limit=memory_limit)
     else:
-        ao2mo_ofc(erifile, mocoef_a, stype='a', memory_limit=memory_limit)
-        ao2mo_ofc(erifile, [mocoef_a, mocoef_b], stype='ab', memory_limit=memory_limit)
-        ao2mo_ofc(erifile, mocoef_b, stype='b', memory_limit=memory_limit)    
+        ao2mo_ofc(erifile, mocoef_a, stype='aa', memory_limit=memory_limit)
+        if mocoef_b is not None:
+            ao2mo_ofc(erifile, (mocoef_a, mocoef_b), stype='ab', memory_limit=memory_limit)
+            ao2mo_ofc(erifile, mocoef_b, stype='bb', memory_limit=memory_limit)
     return 0
 
 def mat_cp_add_jk(erifile, alpha, nocc_a, nvir_a, nocc_b, nvir_b, memory_limit):
@@ -920,7 +931,7 @@ def cdmft_kernel(mol, coords, weights, wgt, fxc, alpha, erifile,
     chkf.close()
     # create dataset: pqrs_aa, pqrs_ab, pqrs_bb
     time1 = time.time()
-    ao2mo(erifile, mocoef_a, mocoef_b, memory_limit=memlimt)
+    ao2mo(erifile, mocoef_a, mocoef_b, memory_limit=memlimt, mpi=True)
     time2 = time.time()
     print(f"AO to MO transformation time: {time2 - time1:.2f} seconds")
     # create dataset: mat_cp_aa, mat_cp_ab, mat_cp_bb
@@ -1124,43 +1135,48 @@ def cdft_kernel(erifile, wfntyp):
 
     return lrf, ff, eta
 
-def eval_acdft(mf, dfa, filename, aim='Hirshfeld'): # dfa = exchange, correlation, dft_type, alpha
-    wfntyp = check_wfn_type(mf)
-    if wfntyp == 'R':
-        moene_a = mf.mo_energy
-        moene_b = None
-        mocoef_a = mf.mo_coeff
-        mocoef_b = None
-        nocc_a = np.count_nonzero(mf.mo_occ == 2.)
-        nocc_b = None
-        nvir_a = np.count_nonzero(mf.mo_occ == 0.)
-        nvir_b = None
-        degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
-        degocc_b = degvir_b = None
-        # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
-        fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
-    elif wfntyp == 'U':
-        moene_a, moene_b = mf.mo_energy
-        mocoef_a, mocoef_b = mf.mo_coeff
-        nocc_a = np.count_nonzero(mf.mo_occ[0] == 1.)
-        nvir_a = np.count_nonzero(mf.mo_occ[0] == 0.)
-        nocc_b = np.count_nonzero(mf.mo_occ[1] == 1.)
-        nvir_b = np.count_nonzero(mf.mo_occ[1] == 0.)
-        degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
-        degocc_b, degvir_b = get_degeneracy(moene_b, nocc_b, nvir_b)
-        # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
-        fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
-    elif wfntyp == "RO":
-        raise NotImplementedError('CDFT evaluation for RO type wavefunction is not implemented yet!')
-    else:
-        raise TypeError('Unknown type of input wavefunction besides R, U, RO!')
+def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlation, dft_type, alpha
 
-    coords = mf.grids.coords
-    weights = mf.grids.weights
-    wgt = AIM.get_aimweights(mf, aim)
     # init chk file
     erifile = filename[:-4]+".h5"
-    chkf = h5py.File(erifile, 'w')
+    chkf = h5py.File(erifile, 'w', driver="mpio", comm=comm)
+
+    if rank == 0:
+        wfntyp = check_wfn_type(mf)
+        if wfntyp == 'R':
+            moene_a = mf.mo_energy
+            moene_b = None
+            mocoef_a = mf.mo_coeff
+            mocoef_b = None
+            nocc_a = np.count_nonzero(mf.mo_occ == 2.)
+            nocc_b = None
+            nvir_a = np.count_nonzero(mf.mo_occ == 0.)
+            nvir_b = None
+            degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
+            degocc_b = degvir_b = None
+            # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
+            fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
+        elif wfntyp == 'U':
+            moene_a, moene_b = mf.mo_energy
+            mocoef_a, mocoef_b = mf.mo_coeff
+            nocc_a = np.count_nonzero(mf.mo_occ[0] == 1.)
+            nvir_a = np.count_nonzero(mf.mo_occ[0] == 0.)
+            nocc_b = np.count_nonzero(mf.mo_occ[1] == 1.)
+            nvir_b = np.count_nonzero(mf.mo_occ[1] == 0.)
+            degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
+            degocc_b, degvir_b = get_degeneracy(moene_b, nocc_b, nvir_b)
+            # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
+            fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
+        elif wfntyp == "RO":
+            raise NotImplementedError('CDFT evaluation for RO type wavefunction is not implemented yet!')
+        else:
+            raise TypeError('Unknown type of input wavefunction besides R, U, RO!')
+        coords = mf.grids.coords
+        weights = mf.grids.weights
+        wgt = aim.get_aimweights(mf, part)
+        # broadcast coords to all processes
+        comm.Bcast(coords, root=0)
+
     chkf.create_dataset('mol_geom', data=mf.mol.atom_coords(), dtype=np.float64, chunks=True)
     chkf.create_dataset('mol_atoms', data=mf.mol.atom_charges(), dtype=np.int32, chunks=True)
     # #chkf.create_dataset('mol_basis', data=np.array(mf.mol._basis), dtype=h5py.special_dtype(vlen=str), chunks=True)

@@ -4,7 +4,7 @@ from scipy import optimize
 from numba import njit, prange
 import numpy as np
 import multiprocessing as mp
-import AIM
+import aim
 
 ni = dft.numint.NumInt()
 
@@ -43,7 +43,7 @@ def get_smat(mf, atom1, atom2):
     get S_uv for atom1 and atom2
     '''
     # wgt = AIM.MinBasIterStock(mf)
-    wgt = AIM.Hirshfeld(mf)
+    wgt = aim.Hirshfeld(mf)
     nmo = mf.mol.nao
     aoval = dft.numint.eval_ao(mf.mol, mf.grids.coords, deriv=0)
     smat = get_AOS2(atom1, atom2, nmo, aoval, mf.grids.weights, wgt)
@@ -540,7 +540,7 @@ def get_nabla_smat(atom1, atom2, mf, wgt):
 def get_nabla_smat_Xa(mf, atom1, atom2):
     natm = mf.mol.natm
     nao = mf.mol.nao
-    wgt = AIM.MinBasIterStock(mf)
+    wgt = aim.MinBasIterStock(mf)
     # get nabla S^A and S^B
     nsmat1, nsmat2 = get_nabla_smat(atom1, atom2, mf, wgt)
     # get d S^A / d X_a and d S^B / d X_a w.r.t nuclei X_a
