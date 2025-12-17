@@ -1,6 +1,7 @@
 from mpi4py import MPI
 import h5py
 import numpy as np
+import time
 
 def ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype, memory_limit):
     comm = MPI.COMM_WORLD
@@ -15,8 +16,9 @@ def ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype, memory_limit):
     nao, nmo = mocoef_a.shape
 
     ijkl = chkf["eri"]
-    pqrs = chkf.create_dataset(f'pqrs_{stype}', (nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True, compression="gzip", compression_opts=9)
+    pqrs = chkf[f'pqrs_{stype}']
 
+    t0 = time.time()
     pq_blocks = [(p0, q0) for p0 in range(0, nmo, batch_pq) for q0 in range(0, nmo, batch_pq)]
     for idx, (p0, q0) in enumerate(pq_blocks):
         if idx % size != rank:
@@ -43,6 +45,9 @@ def ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype, memory_limit):
                         pqrs_block += np.einsum("pqkl,kr,ls->pqrs", pqkl[:, :, k0:k1, l0:l1], Ck, Cl, optimize=True)
         # update final block
         pqrs[p0:p1, q0:q1, :, :] = pqrs_block
+    t1 = time.time()
+    if rank == 0:
+        print(f"AO to MO transformation time for {stype}: {t1 - t0:.2f} seconds")
     comm.Barrier()
     chkf.close()
     return 0

@@ -2,7 +2,7 @@ import numpy as np
 from pyscf import scf,gto,dft
 import h5py
 import sys
-# sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
+sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
 sys.path.insert(1, '/home/binn/Github/PyCDFT/pycdft')
 import acdft3
 import acdft
@@ -70,7 +70,7 @@ mol.cart = False
 mol.symmetry = False
 mol.build()
 
-mf = dft.RKS(mol)
+mf = dft.KS(mol)
 mf.xc = 'blyp'
 mf.damp = 0.5
 mf.level_shift = 0.2
