@@ -4,7 +4,7 @@ import h5py
 import sys
 sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
 sys.path.insert(1, '/home/binn/Github/PyCDFT/pycdft')
-import acdft3
+# import acdft3
 import acdft
 
 mol = gto.M(
@@ -13,9 +13,9 @@ mol = gto.M(
         # O    0.00000000    0.00000000    0.11767600
         # H    0.00000000    0.76026300   -0.47070300
         # H    0.00000000   -0.76026300   -0.47070300
-        # HF
-        F   0.00000000    0.00000000    0.09223100
-        H   0.00000000    0.00000000   -0.83008100
+        # # HF
+        # F   0.00000000    0.00000000    0.09223100
+        # H   0.00000000    0.00000000   -0.83008100
         # # NH3
         # N    0.00000000    0.00000000    0.11542300
         # H    0.00000000    0.93793500   -0.26932000
@@ -32,6 +32,15 @@ mol = gto.M(
         # H    0.00000000    0.00000000    1.65960400
         # C    0.00000000    0.00000000   -0.59801200
         # H    0.00000000    0.00000000   -1.65960400
+        # C2H6
+         C    0.00000000    0.00000000    0.76356700
+         H   -0.50804500    0.87999500    1.16097700
+         H    1.01612000   -0.00001800    1.16097700
+         H   -0.50807600   -0.87997700    1.16097700
+         C    0.00000000    0.00000000   -0.76356700
+         H    0.50804500    0.87999500   -1.16097700
+         H    0.50807600   -0.87997700   -1.16097700
+         H   -1.01612000   -0.00001800   -1.16097700
         # # ben-CN
         # C   0.60869700   -0.00001100    0.00000000
         # C  -0.09075900    1.21152300    0.00000100
@@ -62,7 +71,7 @@ mol = gto.M(
         # H    2.67691500    0.77500600    0.00003700
             ''',
     unit = 'Ang', # or 'B'
-    basis = 'def2tzvp',
+    basis = 'def2svp',
     charge = 0,
     spin = 0,
 )
@@ -70,7 +79,7 @@ mol.cart = False
 mol.symmetry = False
 mol.build()
 
-mf = dft.KS(mol)
+mf = dft.UKS(mol)
 mf.xc = 'blyp'
 mf.damp = 0.5
 mf.level_shift = 0.2
@@ -86,9 +95,4 @@ filename = 'molecule.out'
 
 # acdft3.eval_acdft(mol, mf, dfa[2], dfa[0], dfa[1], dfa[3], filename, part='MBIS')
 
-ret = acdft.eval_acdft(mf, dfa, filename, part='MBIS')
-
-with h5py.File('molecule.h5', 'r') as f:
-    print(f['cdft_eta'][:5, :5])
-
-print(ret)
+acdft.eval_acdft(mf, dfa, filename, part='MBIS')

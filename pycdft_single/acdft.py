@@ -8,7 +8,6 @@ from numba import njit, prange
 import numpy as np
 import pylibxc
 import aim
-import parallel
 
 def check_wfn_type(mf):
     moocc = mf.mo_occ
@@ -250,17 +249,13 @@ def ao2mo_ofc(erifile, mocoef_x, stype, memory_limit):
     chkf.close()
     return 0
 
-def ao2mo(erifile, mocoef_a, mocoef_b, memory_limit, mpi=True):
-    if mpi is True:
-        parallel.ao2mo_mpi(erifile, mocoef_a, mocoef_a, stype='aa', memory_limit=memory_limit)
-        if mocoef_b is not None:
-            parallel.ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype='ab', memory_limit=memory_limit)
-            parallel.ao2mo_mpi(erifile, mocoef_b, mocoef_b, stype='bb', memory_limit=memory_limit)
-    else:
-        ao2mo_ofc(erifile, mocoef_a, stype='aa', memory_limit=memory_limit)
-        if mocoef_b is not None:
-            ao2mo_ofc(erifile, (mocoef_a, mocoef_b), stype='ab', memory_limit=memory_limit)
-            ao2mo_ofc(erifile, mocoef_b, stype='bb', memory_limit=memory_limit)
+def ao2mo(erifile, mocoef_a, mocoef_b, memory_limit):
+
+    ao2mo_ofc(erifile, mocoef_a, stype='aa', memory_limit=memory_limit)
+    if mocoef_b is not None:
+        ao2mo_ofc(erifile, (mocoef_a, mocoef_b), stype='ab', memory_limit=memory_limit)
+        ao2mo_ofc(erifile, mocoef_b, stype='bb', memory_limit=memory_limit)
+        
     return 0
 
 def mat_cp_add_jk(erifile, alpha, nocc_a, nvir_a, nocc_b, nvir_b, memory_limit):
@@ -927,7 +922,7 @@ def cdmft_kernel(mol, coords, weights, wgt, fxc, alpha, erifile,
     chkf.close()
     # create dataset: pqrs_aa, pqrs_ab, pqrs_bb
     time1 = time.time()
-    ao2mo(erifile, mocoef_a, mocoef_b, memory_limit=memlimt, mpi=True)
+    ao2mo(erifile, mocoef_a, mocoef_b, memory_limit=memlimt)
     time2 = time.time()
     print(f"AO to MO transformation time: {time2 - time1:.2f} seconds")
     # create dataset: mat_cp_aa, mat_cp_ab, mat_cp_bb

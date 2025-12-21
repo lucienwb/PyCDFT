@@ -151,7 +151,7 @@ def eval_fxc(mf, exchange, correlation, dfa_type, spin='unpolarized'):
 
     return fxc
 
-def mat_aom(erifile, natm, nocc, nvir, moval, weights, wgt, degocc, degvir, spin='a'):
+def atomovlp(natm, nocc, nvir, moval, weights, wgt, degocc, degvir):
     aom = np.zeros((natm, nocc, nvir))
     for k in range(natm):
         for i in range(nocc):
@@ -176,17 +176,36 @@ def mat_aom(erifile, natm, nocc, nvir, moval, weights, wgt, degocc, degvir, spin
             start = nocc + i
             end = min(nocc + i + count + 1, nocc + nvir)
             ffaom[:, start:end] = np.mean(ffaom[:, start:end], axis=1, keepdims=True)
+    return aom, ffaom
 
+def mat_aom(erifile):
     chkf = h5py.File(erifile, 'a')
-    aom = chkf.create_dataset('aom_'+spin, data=aom, dtype=np.float64, chunks=True)
-    ffaom = chkf.create_dataset('ffaom_'+spin, data=ffaom, dtype=np.float64, chunks=True)
+    natom = chkf['natom'][()]
+    weights = chkf['weights'][:]
+    wgt = chkf['wgt'][:, :]
+    aoval = chkf['aoval'][:, :]
+    nocc_a = chkf['nocc_a'][()]
+    nvir_a = chkf['nvir_a'][()]
+    mocoef_a = chkf['mocoef_a'][:, :]
+    degocc_a = chkf['degocc_a'][:]
+    degvir_a = chkf['degvir_a'][:]
+    aom, ffaom = atomovlp(natom, nocc_a, nvir_a, np.dot(aoval, mocoef_a), weights, wgt, degocc_a, degvir_a)
+    chkf['aom_a'][:, :, :] = aom
+    chkf['ffaom_a'][:, :] = ffaom
+    if chkf['wfntyp'][()] == b'U':
+        nocc_b = chkf['nocc_b'][()]
+        nvir_b = chkf['nvir_b'][()]
+        mocoef_b = chkf['mocoef_b'][:, :]
+        degocc_b = chkf['degocc_b'][:]
+        degvir_b = chkf['degvir_b'][:]
+        aom, ffaom = atomovlp(natom, nocc_b, nvir_b, np.dot(aoval, mocoef_b), weights, wgt, degocc_b, degvir_b)
+        chkf['aom_b'][:, :, :] = aom
+        chkf['ffaom_b'][:, :] = ffaom
+
     chkf.close()
     return 0
 
-def ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype):
-
-    batch_pq = 20
-    batch_ao = 20
+def ao2mo_mpi(erifile, mocoef_a, mocoef_b, batch_mo, batch_ao, stype):
 
     chkf = h5py.File(erifile, 'a', driver="mpio", comm=comm)
 
@@ -197,12 +216,12 @@ def ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype):
     pqrs = chkf[f'pqrs_{stype}']
 
     t0 = time.time()
-    pq_blocks = [(p0, q0) for p0 in range(0, nmo, batch_pq) for q0 in range(0, nmo, batch_pq)]
+    pq_blocks = [(p0, q0) for p0 in range(0, nmo, batch_mo) for q0 in range(0, nmo, batch_mo)]
     for idx, (p0, q0) in enumerate(pq_blocks):
         if idx % size != rank:
             continue
-        p1 = min(p0 + batch_pq, nmo)
-        q1 = min(q0 + batch_pq, nmo)
+        p1 = min(p0 + batch_mo, nmo)
+        q1 = min(q0 + batch_mo, nmo)
         pqrs_block = np.zeros((p1 - p0, q1 - q0, nmo, nmo))
         # ---------- (i,j) -> (p,q) ----------
         for i0 in range(0, nao, batch_ao):
@@ -230,129 +249,124 @@ def ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype):
     chkf.close()
     return 0
 
-def ao2mo(erifile):
-
+def ao2mo(erifile, memlimit):
     chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
-    if chkf['mocoef'].ndim == 2:
-        mocoef_a = chkf['mocoef'][:, :]
-        mocoef_b = None
-    elif chkf['mocoef'].ndim == 3:
-        mocoef_a = chkf['mocoef'][0, :, :]
-        mocoef_b = chkf['mocoef'][1, :, :]
+    mocoef_a = chkf['mocoef_a'][:, :]
+    nmo = mocoef_a.shape[1]
+    if chkf['wfntyp'][()] == b'U':
+        mocoef_b = chkf['mocoef_b'][:, :]
     else:
-        raise ValueError("Invalid mocoef dimensions in checkpoint file.")
+        mocoef_b = None
     chkf.close()
 
-    ao2mo_mpi(erifile, mocoef_a, mocoef_a, stype='aa')
+    moao = int(0.8 * memlimit * 1024 * 1024 / 8 / nmo / nmo / 2)
+    batch_mo = min(int(np.sqrt(moao * 6 / 4)), nmo)
+    batch_ao = min(int(np.sqrt(moao * 4 / 6)), nmo)
+    if rank == 0:
+        print(f"  Using batch_mo = {batch_mo} / {nmo}, batch_ao = {batch_ao} / {nmo}, product = {batch_mo * batch_ao} / {moao}")
+    comm.Barrier()
+
+    ao2mo_mpi(erifile, mocoef_a, mocoef_a, batch_mo, batch_ao, stype='aa')
     if mocoef_b is not None:
-        ao2mo_mpi(erifile, mocoef_a, mocoef_b, stype='ab')
-        ao2mo_mpi(erifile, mocoef_b, mocoef_b, stype='bb')
+        ao2mo_mpi(erifile, mocoef_a, mocoef_b, batch_mo, batch_ao, stype='ab')
+        ao2mo_mpi(erifile, mocoef_b, mocoef_b, batch_mo, batch_ao, stype='bb')
     return 0
 
 def mat_cp_add_jk(erifile):
     # Open file
-    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
+    chkf = h5py.File(erifile, 'a')
     alpha = chkf['dfa_xx'][()]
-    if 'degocc_b' in chkf:
-        nocc_a = chkf['nocc'][0]
-        nocc_b = chkf['nocc'][1]
-        nvir_a = chkf['nvir'][0]
-        nvir_b = chkf['nvir'][1]
+    nocc_a = chkf['nocc_a'][()]
+    nvir_a = chkf['nvir_a'][()]
+    if chkf['wfntyp'][()] == b'U':
+        nocc_b = chkf['nocc_b'][()]
+        nvir_b = chkf['nvir_b'][()]
     else:
-        nocc_a = chkf['nocc'][()]
         nocc_b = None
-        nvir_a = chkf['nvir'][()]
         nvir_b = None
-    
+
     if nocc_b is not None and nvir_b is not None:
         coef = 2
     else:
         coef = 4
+    
     nmo = nocc_a + nvir_a
 
     batch_size = 10
 
-    if rank == 0:
-        # Add J, K for alpha spin
-        pqrs_aa = chkf['pqrs_aa']
-        mat_cp_aa_full = chkf['eri_buf']
-        mat_cp_aa_full[...] = 0.0
+    # Add J, K for alpha spin
+    pqrs_aa = chkf['pqrs_aa']
+    mat_cp_aa_full = chkf['eri_buf']
+    mat_cp_aa_full[...] = 0.0
+    for i_start in range(0, nmo, batch_size):
+        i_end = min(nmo, i_start + batch_size)
+        slab = pqrs_aa[i_start:i_end, :, :, :][...]
+        mat_cp_aa_full[i_start:i_end, :, :, :] = coef * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
+    # truncate pqrs to iajb
+    mat_cp_aa = chkf['mat_cp_aa']
+    mat_cp_aa[...] = 0.0
+    for i_start in range(0, nocc_a, batch_size):
+        i_end = min(nocc_a, i_start + batch_size)
+        mat_cp_aa[i_start:i_end, :, :, :] = mat_cp_aa_full[i_start:i_end, nocc_a:, :nocc_a, nocc_a:][...]
+    if nocc_b is not None and nvir_b is not None:
+        # Add J for mix spin
+        pqrs_ab = chkf['pqrs_ab']
+        mat_cp_ab_full = chkf['eri_buf']
         for i_start in range(0, nmo, batch_size):
             i_end = min(nmo, i_start + batch_size)
-            slab = pqrs_aa[i_start:i_end, :, :, :][...]
-            mat_cp_aa_full[i_start:i_end, :, :, :] = coef * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
+            slab = pqrs_ab[i_start:i_end, :, :, :][...]
+            mat_cp_ab_full[i_start:i_end, :, :, :] = 2 * slab
         # truncate pqrs to iajb
-        mat_cp_aa = chkf['mat_cp_aa']
-        mat_cp_aa[...] = 0.0
+        mat_cp_ab = chkf['mat_cp_ab']
         for i_start in range(0, nocc_a, batch_size):
             i_end = min(nocc_a, i_start + batch_size)
-            mat_cp_aa[i_start:i_end, :, :, :] = mat_cp_aa_full[i_start:i_end, nocc_a:, :nocc_a, nocc_a:][...]
+            mat_cp_ab[i_start:i_end, :, :, :] = mat_cp_ab_full[i_start:i_end, nocc_a:, :nocc_b, nocc_b:][...]
+        # Add J, K for beta spin
+        pqrs_bb = chkf['pqrs_bb']
+        mat_cp_bb_full = chkf['eri_buf']
+        mat_cp_bb_full[...] = 0.0
+        for i_start in range(0, nmo, batch_size):
+            i_end = min(nmo, i_start + batch_size)
+            slab = pqrs_bb[i_start:i_end, :, :, :][...]
+            mat_cp_bb_full[i_start:i_end, :, :, :] = 2 * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
+        # truncate pqrs to iajb
+        mat_cp_bb = chkf['mat_cp_bb']
+        for i_start in range(0, nocc_b, batch_size):
+            i_end = min(nocc_b, i_start + batch_size)
+            mat_cp_bb[i_start:i_end, :, :, :] = mat_cp_bb_full[i_start:i_end, nocc_b:, :nocc_b, nocc_b:][...]
 
-        if nocc_b is not None and nvir_b is not None:
-            # Add J for mix spin
-            pqrs_ab = chkf['pqrs_ab']
-            mat_cp_ab_full = chkf['eri_buf']
-            for i_start in range(0, nmo, batch_size):
-                i_end = min(nmo, i_start + batch_size)
-                slab = pqrs_ab[i_start:i_end, :, :, :][...]
-                mat_cp_ab_full[i_start:i_end, :, :, :] = 2 * slab
-            # truncate pqrs to iajb
-            mat_cp_ab = chkf['mat_cp_ab']
-            for i_start in range(0, nocc_a, batch_size):
-                i_end = min(nocc_a, i_start + batch_size)
-                mat_cp_ab[i_start:i_end, :, :, :] = mat_cp_ab_full[i_start:i_end, nocc_a:, :nocc_b, nocc_b:][...]
-
-            # Add J, K for beta spin
-            pqrs_bb = chkf['pqrs_bb']
-            mat_cp_bb_full = chkf['eri_buf']
-            mat_cp_bb_full[...] = 0.0
-            for i_start in range(0, nmo, batch_size):
-                i_end = min(nmo, i_start + batch_size)
-                slab = pqrs_bb[i_start:i_end, :, :, :][...]
-                mat_cp_bb_full[i_start:i_end, :, :, :] = 2 * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
-            # truncate pqrs to iajb
-            mat_cp_bb = chkf['mat_cp_bb']
-            for i_start in range(0, nocc_b, batch_size):
-                i_end = min(nocc_b, i_start + batch_size)
-                mat_cp_bb[i_start:i_end, :, :, :] = mat_cp_bb_full[i_start:i_end, nocc_b:, :nocc_b, nocc_b:][...]
-
-    comm.Barrier()
     chkf.close()
     return 0
 
 def mat_cp_add_epsilon(erifile):
     # Open file
-    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
-    # moene_a, moene_b, nocc_a, nvir_a, nocc_b, nvir_b
-    if 'degocc_b' in chkf:
-        moene_a = chkf['moene'][0, :]
-        moene_b = chkf['moene'][1, :]
-        nocc_a = chkf['nocc'][0]
-        nocc_b = chkf['nocc'][1]
-        nvir_a = chkf['nvir'][0]
-        nvir_b = chkf['nvir'][1]
+    chkf = h5py.File(erifile, 'a')
+    nocc_a = chkf['nocc_a'][()]
+    nvir_a = chkf['nvir_a'][()]
+    moene_a = chkf['moene_a'][:]
+    if chkf['wfntyp'][()] == b'U':
+        nocc_b = chkf['nocc_b'][()]
+        nvir_b = chkf['nvir_b'][()]
+        moene_b = chkf['moene_b'][:]
     else:
-        moene_a = chkf['moene'][:]
-        moene_b = None
-        nocc_a = chkf['nocc'][()]
         nocc_b = None
-        nvir_a = chkf['nvir'][()]
         nvir_b = None
-    if rank == 0:
-        # Add energy difference to alpha spin
-        mat_cp_aa = chkf['mat_cp_aa']
-        for i in range(nocc_a):
-            for a in range(nvir_a):
-                tmp = mat_cp_aa[i, a, i, a]
-                mat_cp_aa[i, a, i, a] = tmp + moene_a[nocc_a + a] - moene_a[i]
-        # Add energy difference to beta spin
-        if moene_b is not None:
-            mat_cp_bb = chkf['mat_cp_bb']
-            for i in range(nocc_b):
-                for a in range(nvir_b):
-                    tmp = mat_cp_bb[i, a, i, a]
-                    mat_cp_bb[i, a, i, a] = tmp + moene_b[nocc_b + a] - moene_b[i]
-    comm.Barrier()
+        moene_b = None
+
+    # Add energy difference to alpha spin
+    mat_cp_aa = chkf['mat_cp_aa']
+    for i in range(nocc_a):
+        for a in range(nvir_a):
+            tmp = mat_cp_aa[i, a, i, a]
+            mat_cp_aa[i, a, i, a] = tmp + moene_a[nocc_a + a] - moene_a[i]
+    # Add energy difference to beta spin
+    if moene_b is not None:
+        mat_cp_bb = chkf['mat_cp_bb']
+        for i in range(nocc_b):
+            for a in range(nvir_b):
+                tmp = mat_cp_bb[i, a, i, a]
+                mat_cp_bb[i, a, i, a] = tmp + moene_b[nocc_b + a] - moene_b[i]
+
     chkf.close()
     return 0
 
@@ -361,76 +375,89 @@ def add_fxc_aa(erifile, moval, fxc, weights, nocc, batch, spin='aa'):
         raise ValueError("spin must be 'aa' or 'bb'")
 
     chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
-    if rank == 0:
-        if 'mat_cp_ab'in chkf:
-            coef = 2
-        else:
-            coef = 4
-        mat_cp = chkf[f'mat_cp_{spin}']
-        Co = moval[:, :nocc]
-        Cv = moval[:, nocc:]
-        for i0 in range(0, nocc, batch):
-            i1 = min(i0 + batch, nocc)
-            for j0 in range(i0, nocc, batch):
-                j1 = min(j0 + batch, nocc)
-                Co_i = Co[:, i0:i1]
-                Co_j = Co[:, j0:j1]
-                temp = coef * np.einsum('pi,pa,p,pj,pb,p->iajb',
-                                 Co_i, Cv, fxc, Co_j, Cv, weights,
-                                 optimize=True)
-            # Add, add transpose
-            mat_cp[i0:i1, :, j0:j1, :] += temp
-            if i0 != j0:
-                mat_cp[j0:j1, :, i0:i1, :] += temp.transpose(2,3,0,1)
+
+    if 'mat_cp_ab'in chkf:
+        coef = 2
+    else:
+        coef = 4
+
+    mat_cp = chkf[f'mat_cp_{spin}']
+    Co = moval[:, :nocc]
+    Cv = moval[:, nocc:]
+
+    block_list = [t for t in range(0, nocc, batch)]
+
+    for idx, i0 in enumerate(block_list):
+        if idx % size != rank:
+            continue
+        i1 = min(i0 + batch, nocc)
+        for j0 in range(i0, nocc, batch):
+            j1 = min(j0 + batch, nocc)
+            Co_i = Co[:, i0:i1]
+            Co_j = Co[:, j0:j1]
+            temp = coef * np.einsum('pi,pa,p,pj,pb,p->iajb',
+                             Co_i, Cv, fxc, Co_j, Cv, weights,
+                             optimize=True)
+        # Add, add transpose
+        mat_cp[i0:i1, :, j0:j1, :] += temp
+        if i0 != j0:
+            mat_cp[j0:j1, :, i0:i1, :] += temp.transpose(2,3,0,1)
     comm.Barrier()
     chkf.close()
     return 0
 
 def add_fxc_ab(erifile, moval_a, moval_b, fxc, weights, nocc_a, nocc_b, batch):
     chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
-    if rank == 0:
-        mat_cp = chkf['mat_cp_ab']
-        Co_a = moval_a[:, :nocc_a]
-        Cv_a = moval_a[:, nocc_a:]
-        Co_b = moval_b[:, :nocc_b]
-        Cv_b = moval_b[:, nocc_b:]
 
-        for i0 in range(0, nocc_a, batch):
-            i1 = min(i0 + batch, nocc_a)
-            for j0 in range(i0, nocc_a, batch):
-                j1 = min(j0 + batch, nocc_a)
-                Co_i_a = Co_a[:, i0:i1]
-                Co_j_b = Co_b[:, j0:j1]
-                temp = 2.0 * np.einsum('pi,pa,p,pj,pb,p->iajb',
-                                Co_i_a, Cv_a, fxc, Co_j_b, Cv_b, weights,
-                                optimize=True)
-            # Add, and transpose
-            mat_cp[i0:i1, :, j0:j1, :] += temp
-            if i0 != j0:
-                mat_cp[j0:j1, :, i0:i1, :] += temp.transpose(2,3,0,1)
+    mat_cp = chkf['mat_cp_ab']
+    Co_a = moval_a[:, :nocc_a]
+    Cv_a = moval_a[:, nocc_a:]
+    Co_b = moval_b[:, :nocc_b]
+    Cv_b = moval_b[:, nocc_b:]
+
+    block_list = [t for t in range(0, nocc_a, batch)]
+
+    for idx, i0 in enumerate(block_list):
+        if idx % size != rank:
+            continue
+        i1 = min(i0 + batch, nocc_a)
+        for j0 in range(i0, nocc_a, batch):
+            j1 = min(j0 + batch, nocc_a)
+            Co_i_a = Co_a[:, i0:i1]
+            Co_j_b = Co_b[:, j0:j1]
+            temp = 2.0 * np.einsum('pi,pa,p,pj,pb,p->iajb',
+                            Co_i_a, Cv_a, fxc, Co_j_b, Cv_b, weights,
+                            optimize=True)
+        # Add, and transpose
+        mat_cp[i0:i1, :, j0:j1, :] += temp
+        if i0 != j0:
+            mat_cp[j0:j1, :, i0:i1, :] += temp.transpose(2,3,0,1)
     comm.Barrier()
     chkf.close()
     return 0
 
-def mat_cp_add_fxc(erifile):
-    batch_size = 10
-
+def mat_cp_add_fxc(erifile, memlimit):
     chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
+    nocc_a = chkf['nocc_a'][()]
+    mocoef_a = chkf['mocoef_a'][:, :]
+    nmo = mocoef_a.shape[1]
     aoval = chkf['aoval'][:, :]
     weights = chkf['weights'][:]
-    if 'degocc_b' in chkf:
-        nocc_a = chkf['nocc'][0]
-        nocc_b = chkf['nocc'][1]
-        mocoef_a = chkf['mocoef'][0, :, :]
-        mocoef_b = chkf['mocoef'][1, :, :]
+    if chkf['wfntyp'][()] == b'U':
+        nocc_b = chkf['nocc_b'][()]
+        mocoef_b = chkf['mocoef_b'][:, :]
         fxc = chkf['dfa_fxc'][:, :]
     else:
-        nocc_a = chkf['nocc'][()]
         nocc_b = None
-        mocoef_a = chkf['mocoef'][:, :]
         mocoef_b = None
         fxc = chkf['dfa_fxc'][:]
     chkf.close()
+
+    batch_max = int(np.sqrt(0.8 * memlimit * 1024 * 1024 / 8 / nmo / nmo / 2))
+    batch_idl = nocc_a // size
+    batch_size = min(batch_max, batch_idl)
+    if rank == 0:
+        print(f"  Using batch_size = {batch_size} / {nocc_a}")
 
     moval_a = np.dot(aoval, mocoef_a)
     moval_b = None
@@ -612,29 +639,26 @@ def mat_orbs_deg_avg(erifile, degocc_a, degvir_a, degocc_b, degvir_b, nocc_a, nv
 
 def mat_orbs(erifile):
 
-    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
+    chkf = h5py.File(erifile, 'a')
     alpha = chkf['dfa_xx'][()]
     aoval = chkf['aoval'][:, :]
     weights = chkf['weights'][:]
+    nocc_a = chkf['nocc_a'][()]
+    nvir_a = chkf['nvir_a'][()]
+    mocoef_a = chkf['mocoef_a'][:, :]
     degocc_a = chkf['degocc_a'][:]
     degvir_a = chkf['degvir_a'][:]
-    if 'degocc_b' in chkf:
-        nocc_a = chkf['nocc'][0]
-        nocc_b = chkf['nocc'][1]
-        nvir_a = chkf['nvir'][0]
-        nvir_b = chkf['nvir'][1]
-        mocoef_a = chkf['mocoef'][0, :, :]
-        mocoef_b = chkf['mocoef'][1, :, :]
+    if chkf['wfntyp'][()] == b'U':
+        nocc_b = chkf['nocc_b'][()]
+        nvir_b = chkf['nvir_b'][()]
+        mocoef_b = chkf['mocoef_b'][:, :]
         degocc_b = chkf['degocc_b'][:]
         degvir_b = chkf['degvir_b'][:]
         fxc = chkf['dfa_fxc'][:, :]
     else:
-        mocoef_a = chkf['mocoef'][:, :]
-        mocoef_b = None
-        nocc_a = chkf['nocc'][()]
         nocc_b = None
-        nvir_a = chkf['nvir'][()]
         nvir_b = None
+        mocoef_b = None
         degocc_b = None
         degvir_b = None
         fxc = chkf['dfa_fxc'][:]
@@ -645,57 +669,54 @@ def mat_orbs(erifile):
     else:
         coef = 4
 
-    if rank == 0:
-        # aa: (fa,fa|ia,aa) (fa,fa|ga,ga)
-        pqrs_aa = chkf['pqrs_aa']
-        mat_fukui_aa = chkf['mat_fukui_aa']
-        mat_eta_aa = chkf['mat_eta_aa']
-        mat_eta_4f_aa = chkf['mat_eta_4f_aa']
-        mat_eta_xx_aa = chkf['mat_eta_xx_aa']
-
+    # aa: (fa,fa|ia,aa) (fa,fa|ga,ga)
+    pqrs_aa = chkf['pqrs_aa']
+    mat_fukui_aa = chkf['mat_fukui_aa']
+    mat_eta_aa = chkf['mat_eta_aa']
+    mat_eta_4f_aa = chkf['mat_eta_4f_aa']
+    mat_eta_xx_aa = chkf['mat_eta_xx_aa']
+    for i in range(nmo):
+        mat_fukui_aa[i] = coef * pqrs_aa[i, i, :nocc_a, nocc_a:] - 2 * alpha * pqrs_aa[i, :nocc_a, i, nocc_a:]
+        mat_eta_aa[i] = pqrs_aa[i, i, :nocc_a, nocc_a:]
+        mat_eta_xx_aa[i] = pqrs_aa[i, :, i, :]
+        for j in range(nmo):
+            mat_eta_4f_aa[i, j] = pqrs_aa[i, i, j, j] 
+    
+    if nocc_b is not None and nvir_b is not None:
+        pqrs_ab = chkf['pqrs_ab']
+        pqrs_bb = chkf['pqrs_bb']
+        # ab: (fa,fa|ib,ab) (fa,fa|gb,gb)
+        mat_fukui_ab = chkf['mat_fukui_ab']
+        mat_eta_ab = chkf['mat_eta_ab']
+        mat_eta_4f_ab = chkf['mat_eta_4f_ab']
         for i in range(nmo):
-            mat_fukui_aa[i] = coef * pqrs_aa[i, i, :nocc_a, nocc_a:] - 2 * alpha * pqrs_aa[i, :nocc_a, i, nocc_a:]
-            mat_eta_aa[i] = pqrs_aa[i, i, :nocc_a, nocc_a:]
-            mat_eta_xx_aa[i] = pqrs_aa[i, :, i, :]
+            mat_fukui_ab[i, :, :] = 2 * pqrs_ab[i, i, :nocc_b, nocc_b:]
+            mat_eta_ab[i, :, :] = pqrs_ab[i, i, :nocc_b, nocc_b:]
             for j in range(nmo):
-                mat_eta_4f_aa[i, j] = pqrs_aa[i, i, j, j] 
-
-        if nocc_b is not None and nvir_b is not None:
-            pqrs_ab = chkf['pqrs_ab']
-            pqrs_bb = chkf['pqrs_bb']
-            # ab: (fa,fa|ib,ab) (fa,fa|gb,gb)
-            mat_fukui_ab = chkf['mat_fukui_ab']
-            mat_eta_ab = chkf['mat_eta_ab']
-            mat_eta_4f_ab = chkf['mat_eta_4f_ab']
-            for i in range(nmo):
-                mat_fukui_ab[i, :, :] = 2 * pqrs_ab[i, i, :nocc_b, nocc_b:]
-                mat_eta_ab[i, :, :] = pqrs_ab[i, i, :nocc_b, nocc_b:]
-                for j in range(nmo):
-                    mat_eta_4f_ab[i, j] = pqrs_ab[i, i, j, j]
-            # ba: (fb,fb|ia,aa) (fb,fb|ga,ga)
-            mat_fukui_ba = chkf['mat_fukui_ba']
-            mat_eta_ba = chkf['mat_eta_ba']
-            mat_eta_4f_ba = chkf['mat_eta_ba']
-            for i in range(nmo):
-                mat_fukui_ba[i] = 2 * pqrs_ab[:nocc_a, nocc_a:, i, i]
-                mat_eta_ba[i] = pqrs_ab[:nocc_a, nocc_a:, i, i]
-                for j in range(nmo):
-                    mat_eta_4f_ba[i, j] = pqrs_ab[j, j, i, i]
-
-            # bb: (fb,fb|ib,ab) (fb,fb|gb,gb)
-            mat_fukui_bb = chkf['mat_fukui_bb']
-            mat_eta_bb = chkf['mat_eta_bb']
-            mat_eta_4f_bb = chkf['mat_eta_4f_bb']
-            mat_eta_xx_bb = chkf['mat_eta_xx_bb']
-            for i in range(nmo):
-                mat_fukui_bb[i] = 2 * pqrs_bb[i, i, :nocc_b, nocc_b:] - 2 * alpha * pqrs_bb[i, :nocc_b, nocc_b:, i]
-                mat_eta_bb[i] = pqrs_bb[i, i, :nocc_b, nocc_b:]
-                mat_eta_xx_bb[i] = pqrs_bb[i, :, i, :]
-                for j in range(nmo):
-                    mat_eta_4f_bb[i, j] = pqrs_bb[i, i, j, j]
+                mat_eta_4f_ab[i, j] = pqrs_ab[i, i, j, j]
+        # ba: (fb,fb|ia,aa) (fb,fb|ga,ga)
+        mat_fukui_ba = chkf['mat_fukui_ba']
+        mat_eta_ba = chkf['mat_eta_ba']
+        mat_eta_4f_ba = chkf['mat_eta_4f_ba']
+        for i in range(nmo):
+            mat_fukui_ba[i] = 2 * pqrs_ab[:nocc_a, nocc_a:, i, i]
+            mat_eta_ba[i] = pqrs_ab[:nocc_a, nocc_a:, i, i]
+            for j in range(nmo):
+                mat_eta_4f_ba[i, j] = pqrs_ab[j, j, i, i]
+        # bb: (fb,fb|ib,ab) (fb,fb|gb,gb)
+        mat_fukui_bb = chkf['mat_fukui_bb']
+        mat_eta_bb = chkf['mat_eta_bb']
+        mat_eta_4f_bb = chkf['mat_eta_4f_bb']
+        mat_eta_xx_bb = chkf['mat_eta_xx_bb']
+        for i in range(nmo):
+            mat_fukui_bb[i] = 2 * pqrs_bb[i, i, :nocc_b, nocc_b:] - 2 * alpha * pqrs_bb[i, :nocc_b, nocc_b:, i]
+            mat_eta_bb[i] = pqrs_bb[i, i, :nocc_b, nocc_b:]
+            mat_eta_xx_bb[i] = pqrs_bb[i, :, i, :]
+            for j in range(nmo):
+                mat_eta_4f_bb[i, j] = pqrs_bb[i, i, j, j]
 
     chkf.close()
-    assert 1==2
+
     # add fxc to orbital matrices
     if mocoef_b is not None and nocc_b is not None:
         mat_orbs_add_fxc_aa(erifile, fxc[:,0], aoval, mocoef_a, weights, spin='aa')
@@ -711,11 +732,11 @@ def mat_orbs(erifile):
     return 0
 
 def mat_u_mk_pure(erifile):
-    chkf = h5py.File(erifile, 'a')
+    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
     mat_cp = chkf['mat_cp_aa']
     mat_fukui = chkf['mat_fukui_aa']
     nmo, nocc, nvir = mat_fukui.shape
-    mat_u_mk_aa = chkf.create_dataset('mat_u_mk_aa', shape=(nmo, nocc, nvir), dtype=np.float64, chunks=True)
+    mat_u_mk_aa = chkf['mat_u_mk_aa']
 
     # define conjugate gradient method
     def matvec_mk_pure(x_1d):
@@ -729,26 +750,31 @@ def mat_u_mk_pure(erifile):
 
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_mk_pure, dtype=np.float64)
 
-    print(f"Starting to solve close shell MK type CP-SCF equation:")
+    if rank == 0:
+        print(f"Starting to solve close shell U=MK type CP-SCF equation:")
+    comm.Barrier()
 
     for i in range(nmo):
-        print(f"  Orbital {i+1} / {nmo}")
+        if i % size != rank:
+            continue
+        print(f"  Rank {rank}: Orbital {i+1} / {nmo}")
         rhs = mat_fukui[i].astype(np.float64).ravel()
 
         sol, info = cg(op, rhs, atol=1e-8, maxiter=800)
         
         if info > 0:
-            print(f"    [!] Orbital {i+1} CG not converged after {info} iter")
-        elif info < 0:
-            print(f"    [!] Orbital {i+1} CG failed (info={info})")
+            print(f"    [!] Rank {rank}: Orbital {i+1} CG not converged after {info} iter")
+        if info < 0:
+            print(f"    [!] Rank {rank}: Orbital {i+1} CG failed (info={info})")
             
         mat_u_mk_aa[i] = sol.reshape(nocc, nvir)
-
+    
+    comm.Barrier()
     chkf.close()
     return 0
 
 def mat_u_mk_mix(erifile):
-    chkf = h5py.File(erifile, 'a')
+    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
     mat_cp_aa = chkf['mat_cp_aa']
     mat_cp_ab = chkf['mat_cp_ab']
     mat_cp_bb = chkf['mat_cp_bb']
@@ -759,11 +785,11 @@ def mat_u_mk_mix(erifile):
     nmo, nocc_a, nvir_a = mat_fukui_aa.shape
     nmo, nocc_b, nvir_b = mat_fukui_bb.shape
     # first iter-solver
-    mat_u_mk_aa = chkf.create_dataset('mat_u_mk_aa', shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
-    mat_u_mk_ab = chkf.create_dataset('mat_u_mk_ab', shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
+    mat_u_mk_aa = chkf['mat_u_mk_aa']
+    mat_u_mk_ab = chkf['mat_u_mk_ab']
     # second iter-solver
-    mat_u_mk_ba = chkf.create_dataset('mat_u_mk_ba', shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
-    mat_u_mk_bb = chkf.create_dataset('mat_u_mk_bb', shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
+    mat_u_mk_ba = chkf['mat_u_mk_ba']
+    mat_u_mk_bb = chkf['mat_u_mk_bb']
 
     # define conjugate gradient method
     def matvec_mk_mix(x_1d):
@@ -791,10 +817,14 @@ def mat_u_mk_mix(erifile):
 
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_mk_mix, dtype=np.float64)
 
-    print(f"Starting to solve open shell MK type CP-SCF equation:")
+    if rank == 0:
+        print(f"Starting to solve open shell U=MK type CP-SCF equation:")
+    comm.Barrier()
 
     for i in range(nmo):
-        print(f"  Orbital {i+1} / {nmo}")
+        if i % size != rank:
+            continue
+        print(f"  Rank {rank}: Orbital {i+1} / {nmo}")
         rhs1_a = mat_fukui_aa[i].astype(np.float64)
         rhs1_b = mat_fukui_ab[i].astype(np.float64)
         rhs1 = np.concatenate((rhs1_a.ravel(), rhs1_b.ravel()))
@@ -806,29 +836,29 @@ def mat_u_mk_mix(erifile):
         sol2, info2 = cg(op, rhs2, atol=1e-8, maxiter=1000) # cg, cgs, gmres
 
         if info1 > 0:
-            print(f"    [!] Orbtial {i+1} CG not converged for alpha spin after {info1} iter")
-        elif info2 > 0:
-            print(f"    [!] Orbtial {i+1} CG not converged for beta spin after {info1} iter")
-        elif info1 < 0:
-            print(f"    [!] Orbtial {i+1} CG failed for alpha spin (info={info1})")
-        elif info2 < 0:
-            print(f"    [!] Orbtial {i+1} CG failed for beta spin (info={info1})")
+            print(f"    [!] Rank {rank}: Orbtial {i+1} CG not converged for alpha spin after {info1} iter")
+        if info2 > 0:
+            print(f"    [!] Rank {rank}: Orbtial {i+1} CG not converged for beta spin after {info1} iter")
+        if info1 < 0:
+            print(f"    [!] Rank {rank}: Orbtial {i+1} CG failed for alpha spin (info={info1})")
+        if info2 < 0:
+            print(f"    [!] Rank {rank}: Orbtial {i+1} CG failed for beta spin (info={info1})")
         
         mat_u_mk_aa[i] = sol1[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
         mat_u_mk_ab[i] = sol1[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
         mat_u_mk_ba[i] = sol2[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
         mat_u_mk_bb[i] = sol2[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
 
+    comm.Barrier()
     chkf.close()
-
     return 0
 
 def mat_u_ms_pure(erifile):
-    chkf = h5py.File(erifile, 'a')
+    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
     mat_cp = chkf['mat_cp_aa']
     aom = chkf['aom_a']
     natm, nocc, nvir = aom.shape
-    mat_u_ms_a = chkf.create_dataset('mat_u_ms_a', shape=(natm, nocc, nvir), dtype=np.float64, chunks=True)
+    mat_u_ms_a = chkf['mat_u_ms_a']
 
     # define conjugate gradient method
     def matvec_ms_pure(x_1d):
@@ -842,26 +872,30 @@ def mat_u_ms_pure(erifile):
 
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_ms_pure, dtype=np.float64)
 
-    print(f"Starting to solve close shell MS type CP-SCF equation:")
+    if rank == 0:
+        print(f"Starting to solve close shell U=MS type CP-SCF equation:")
+    comm.Barrier()
 
     for i in range(natm):
-        print(f"  Atom {i+1} / {natm}")
+        if i % size != rank:
+            continue
+        print(f"  Rank {rank}: Atom {i+1} / {natm}")
         rhs = aom[i].astype(np.float64).ravel()
 
-        sol, info = cg(op, rhs, atol=1e-8, maxiter=800)
+        sol, info = cg(op, rhs, atol=1e-8, maxiter=1000)
         
         if info > 0:
-            print(f"    [!] Atom {i+1} CG not converged after {info} iter")
-        elif info < 0:
-            print(f"    [!] Atom {i+1} CG failed (info={info})")
+            print(f"    [!] Rank {rank}: Atom {i+1} CG not converged after {info} iter")
+        if info < 0:
+            print(f"    [!] Rank {rank}: Atom {i+1} CG failed (info={info})")
             
         mat_u_ms_a[i] = sol.reshape(nocc, nvir)
-
+    comm.Barrier()
     chkf.close()
     return 0
 
 def mat_u_ms_mix(erifile):
-    chkf = h5py.File(erifile, 'a')
+    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
     mat_cp_aa = chkf['mat_cp_aa']
     mat_cp_ab = chkf['mat_cp_ab']
     mat_cp_bb = chkf['mat_cp_bb']
@@ -869,8 +903,8 @@ def mat_u_ms_mix(erifile):
     aom_b = chkf['aom_b']
     natm, nocc_a, nvir_a = aom_a.shape
     natm, nocc_b, nvir_b = aom_b.shape
-    mat_u_ms_a = chkf.create_dataset('mat_u_ms_a', shape=(natm, nocc_a, nvir_a), dtype=np.float64, chunks=True)
-    mat_u_ms_b = chkf.create_dataset('mat_u_ms_b', shape=(natm, nocc_b, nvir_b), dtype=np.float64, chunks=True)
+    mat_u_ms_a = chkf['mat_u_ms_a']
+    mat_u_ms_b = chkf['mat_u_ms_b']
 
     # define conjugate gradient method
     def matvec_ms_mix(x_1d):
@@ -898,10 +932,14 @@ def mat_u_ms_mix(erifile):
 
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_ms_mix, dtype=np.float64)
 
-    print(f"Starting to solve open shell MS type CP-SCF equation:")
+    if rank == 0:
+        print(f"Rank {rank}: Starting to solve open shell U=MS type CP-SCF equation:")
+    comm.Barrier()
 
     for i in range(natm):
-        print(f"  Atom {i+1} / {natm}")
+        if i % size != rank:
+            continue
+        print(f"  Rank {rank}: Atom {i+1} / {natm}")
         rhs_a = aom_a[i].astype(np.float64)
         rhs_b = aom_b[i].astype(np.float64)
         rhs = np.concatenate((rhs_a.ravel(), rhs_b.ravel()))
@@ -909,18 +947,18 @@ def mat_u_ms_mix(erifile):
         sol, info = cg(op, rhs, atol=1e-8, maxiter=1000) # cg, cgs, gmres
 
         if info > 0:
-            print(f"    [!] Atom {i+1} CG not converged after {info} iter")
-        elif info < 0:
-            print(f"    [!] Atom {i+1} CG failed (info={info})")
+            print(f"    [!] Rank {rank}: Atom {i+1} CG not converged after {info} iter")
+        if info < 0:
+            print(f"    [!] Rank {rank}: Atom {i+1} CG failed (info={info})")
         
         mat_u_ms_a[i] = sol[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
         mat_u_ms_b[i] = sol[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
-
+    comm.Barrier()
     chkf.close()
 
     return 0
 
-def mat_fmat(erifile, degocc, degvir, nocc, nvir, spin):
+def fukuimat(erifile, degocc, degvir, nocc, nvir, spin):
     '''
     Fukui matrix of the type: F_pp\sigma,ia\tau
     degocc, degvir: degeneracy of the occupied and virtual orbital of \sigma = \tau spin
@@ -956,115 +994,136 @@ def mat_fmat(erifile, degocc, degvir, nocc, nvir, spin):
                 start = nocc + i
                 end = min(nocc + i + count + 1, nocc + nvir)
                 fmat[start:end, arr, arr] = np.mean(fmat[start:end, arr, arr], axis=0, keepdims=True)
-
-    chkf.create_dataset(f'fmat_{spin}', data=fmat, dtype=np.float64, chunks=True)
+    
+    chkf[f'fmat_{spin}'][:, :, :] = fmat
+    chkf.close()
     return 0
 
-def cdmft_kernel(mol, erifile, memlimt=4000):
+def mat_fmat(erifile):
+    chkf = h5py.File(erifile, 'a')
+    nocc_a = chkf['nocc_a'][()]
+    nvir_a = chkf['nvir_a'][()]
+    degocc_a = chkf['degocc_a'][:]
+    degvir_a = chkf['degvir_a'][:]
+    fukuimat(erifile, degocc_a, degvir_a, nocc_a, nvir_a, spin='aa')
+    if chkf['wfntyp'][()] == b'U':
+        nocc_b = chkf['nocc_b'][()]
+        nvir_b = chkf['nvir_b'][()]
+        degocc_b = chkf['degocc_b'][:]
+        degvir_b = chkf['degvir_b'][:]
+        fukuimat(erifile, None, None, nocc_b, nvir_b, spin='ab')
+        fukuimat(erifile, None, None, nocc_a, nvir_a, spin='ba')
+        fukuimat(erifile, degocc_b, degvir_b, nocc_b, nvir_b, spin='bb')
+
+def cdmft_kernel(mol, erifile, memlimt=512):
     '''
     Kernel to compute the coupled-perturbed, Fukui and Hardness matrices from CDMFT
     '''
-    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
     if rank == 0:
+        chkf = h5py.File(erifile, 'a')
+        wfntyp = chkf['wfntyp'][()] # b'R', b'U', b'RO'
         time1 = time.time()
         chkf["eri"][:, :, :, :] = mol.intor('int2e')
         time2 = time.time()
         print(f"ERI integral computation time: {time2 - time1:.2f} seconds")
+        chkf.close()
+    else:
+        wfntyp = None
+    wfntyp = comm.bcast(wfntyp, root=0)
     comm.Barrier()
-    chkf.close()
+    
     # update: pqrs_aa, pqrs_ab, pqrs_bb
     time1 = time.time()
-    ao2mo(erifile)
+    ao2mo(erifile, memlimit=memlimt)
     time2 = time.time()
     if rank == 0:
         print(f"Total AO to MO transformation time: {time2 - time1:.2f} seconds")
     comm.Barrier()
 
-    # update: mat_cp_aa, mat_cp_ab, mat_cp_bb
-    time1 = time.time()
-    mat_cp_add_jk(erifile)
-    mat_cp_add_epsilon(erifile)
-    time2 = time.time()
     if rank == 0:
+        time1 = time.time()
+        mat_cp_add_jk(erifile)
+        mat_cp_add_epsilon(erifile)
+        time2 = time.time()
         print(f"RPA CP matrix construction time: {time2 - time1:.2f} seconds")
     comm.Barrier()
-    # update: mat_cp_aa, mat_cp_ab, mat_cp_bb
+
     time1 = time.time()
-    mat_cp_add_fxc(erifile)
+    mat_cp_add_fxc(erifile, memlimit=memlimt)
     time2 = time.time()
     if rank == 0:
         print(f"DFA CP matrix construction time: {time2 - time1:.2f} seconds")
     comm.Barrier()
 
-    # update: mat_ff, mat_eta_ff, mat_eta_jb
-    time1 = time.time()
-    mat_orbs(erifile)
-    time2 = time.time()
     if rank == 0:
+        time1 = time.time()
+        mat_orbs(erifile)
+        time2 = time.time()
         print(f"Orbital matrices construction time: {time2 - time1:.2f} seconds")
+        time1 = time.time()
+        mat_aom(erifile)
+        time2 = time.time()
+        print(f"Atomic overlap matrices construction time: {time2 - time1:.2f} seconds")
     comm.Barrier()
 
-
-
-
-
-    # create dataset: aom_a, aom_b
-    mat_aom(erifile, mol.natm, nocc_a, nvir_a, np.dot(aoval, mocoef_a), weights, wgt, degocc_a, degvir_a, spin='a')
-    if moene_b is not None:
-        mat_aom(erifile, mol.natm, nocc_b, nvir_b, np.dot(aoval, mocoef_b), weights, wgt, degocc_b, degvir_b, spin='b')
-    # create dataset: mat_u_ms_a, mat_u_ms_b, mat_u_mk_aa, mat_u_mk_ab, mat_u_mk_ba, mat_u_mk_bb
-    if moene_b is not None:
+    time1 = time.time()
+    if wfntyp == b'U':
         mat_u_ms_mix(erifile)
         mat_u_mk_mix(erifile)
     else:
         mat_u_ms_pure(erifile)
         mat_u_mk_pure(erifile)
-    # create dataset: fmat_aa, fmat_ab, fmat_ba, fmat_bb
-    if moene_b is not None:
-        mat_fmat(erifile, degocc_a, degvir_a, nocc_a, nvir_a, spin='aa')
-        mat_fmat(erifile, None, None, nocc_b, nvir_b, spin='ab')
-        mat_fmat(erifile, None, None, nocc_a, nvir_a, spin='ba')
-        mat_fmat(erifile, degocc_b, degvir_b, nocc_b, nvir_b, spin='bb')
-    else:
-        mat_fmat(erifile, degocc_a, degvir_a, nocc_a, nvir_a, spin='aa')
-    # create dataset: lrm_aa, lrm_ab, lrm_bb
-    # mat_lrm(erifile)
+    time2 = time.time()
+    if rank == 0:
+        print(f"U matrix from CP-SCF equation solving time: {time2 - time1:.2f} seconds")
+    comm.Barrier()
+
+    if rank == 0:
+        time1 = time.time()
+        mat_fmat(erifile)
+        time2 = time.time()
+        print(f"Fukui matrix construction time: {time2 - time1:.2f} seconds")
+        # mat_lrm(erifile) # to be implemented
+
+    comm.Barrier()
 
     return 0
 
 def cdft_n0v2(fp, wfntyp):
-    if wfntyp == 'R':
+    if wfntyp == b'R':
         uu = fp['mat_u_ms_a'][:]
         ss = fp['aom_a'][:]
-        ret = -4 * np.einsum('pij,qij->pq', uu, ss)
-    elif wfntyp == 'U':
+        ret_a = -4 * np.einsum('pij,qij->pq', uu, ss)
+        ret_b = None
+    elif wfntyp == b'U':
         uu = fp['mat_u_ms_a'][:]
         ss = fp['aom_a'][:]
-        ret = -2 * np.einsum('pij,qij->pq', uu, ss)
+        ret_a = -2 * np.einsum('pij,qij->pq', uu, ss)
         uu = fp['mat_u_ms_b'][:]
         ss = fp['aom_b'][:]
-        ret += -2 * np.einsum('pij,qij->pq', uu, ss)
-    elif wfntyp == 'RO':
+        ret_b = -2 * np.einsum('pij,qij->pq', uu, ss)
+    elif wfntyp == b'RO':
         raise NotImplementedError('RO type wfn is not implemented yet!')
     else:
         raise TypeError('Unknown wfn type!')
 
-    return ret
+    return ret_a, ret_b
 
 def cdft_n1v1(fp, wfntyp):
-    if wfntyp == 'R':
+    if wfntyp == b'R':
         # method 1: use u_ms
         # uu = fp['mat_u_ms_a'][:]
         # kk = fp['mat_fukui_aa'][:]
         # ss = fp['ffaom_a'][:]
-        # ret = ss - np.einsum('pij,kij->pk', uu, kk)
+        # ret_a = ss - np.einsum('pij,kij->pk', uu, kk)
 
         # method 2: use u_mk
         uu = fp['mat_u_mk_aa'][:]
         ss = fp['aom_a'][:]
         ff = fp['ffaom_a'][:]
-        ret = ff - np.einsum('pij,kij->kp', uu, ss)
-    elif wfntyp == 'U':
+        ret_a = ff - np.einsum('pij,kij->kp', uu, ss)
+        ret_b = None
+    elif wfntyp == b'U':
         # # method 1: use u_ms
         # # alpha spin fukui
         # uu = fp['mat_u_ms_a'][:]
@@ -1082,7 +1141,6 @@ def cdft_n1v1(fp, wfntyp):
         # uu = fp['mat_u_ms_a'][:]
         # kk = fp['mat_fukui_ba'][:]
         # ret_b -= np.einsum('pij,kij->pk', uu, kk)
-        # ret = np.array([ret_a, ret_b])
 
         # method 2: use u_mk
         # alpha spin fukui
@@ -1101,26 +1159,26 @@ def cdft_n1v1(fp, wfntyp):
         uu = fp['mat_u_mk_ba'][:]
         ss = fp['aom_a'][:]
         ret_b -= np.einsum('pij,kij->kp', uu, ss)
-        ret = np.array([ret_a, ret_b])
 
-    elif wfntyp == 'RO':
+    elif wfntyp == b'RO':
         raise NotImplementedError('RO type wfn is not implemented yet!')
     else:
         raise TypeError('Unknown wfn type!')
 
-    return ret
+    return ret_a, ret_b
 
 def cdft_n2v0(fp, wfntyp):
-    if wfntyp == 'R':
+    if wfntyp == b'R':
         f4 = fp['mat_eta_4f_aa'][:]
         uu = fp['mat_u_mk_aa'][:]
         fe = fp['mat_eta_aa'][:]
-        ret = f4 - np.einsum('pij,qij->pq', uu, fe)
+        ret_aa = f4 - np.einsum('pij,qij->pq', uu, fe)
         if 'dfa_exx' in fp:
             uu = fp['fmat_aa'][:]
             fe = fp['mat_eta_xx_aa'][:]
-            ret -= fp['dfa_exx'] * np.einsum('pij,qij->pq', uu, fe)
-    elif wfntyp == 'U':
+            ret_aa -= fp['dfa_exx'] * np.einsum('pij,qij->pq', uu, fe)
+        ret_ab = ret_ba = ret_bb = None
+    elif wfntyp == b'U':
         # alpha-alpha spin hardness
         f4 = fp['mat_eta_4f_aa'][:]
         uu = fp['mat_u_mk_aa'][:]
@@ -1162,32 +1220,39 @@ def cdft_n2v0(fp, wfntyp):
             uu = fp['fmat_bb'][:]
             fe = fp['mat_eta_xx_bb'][:]
             ret_bb -= fp['dfa_exx'] * np.einsum('pij,qij->pq', uu, fe)
-        
-        ret = np.array([ret_aa, ret_ab, ret_ba, ret_bb])
 
-    elif wfntyp == 'RO':
+    elif wfntyp == b'RO':
         raise NotImplementedError('RO type wfn is not implemented yet!')
     else:
         raise TypeError('Unknown wfn type!')
 
-    return ret
+    return ret_aa, ret_ab, ret_ba, ret_bb
 
-def cdft_kernel(erifile, wfntyp):
+def cdft_kernel(erifile):
     '''
     Kernel function to evaluate CDFT response functions
     '''
-    chkf = h5py.File(erifile, 'a')
+    if rank == 0:
+        chkf = h5py.File(erifile, 'a')
 
-    lrf = cdft_n0v2(chkf, wfntyp)
-    chkf.create_dataset('cdft_lrf', data=lrf, dtype=np.float64, chunks=True)
-    ff = cdft_n1v1(chkf, wfntyp)
-    chkf.create_dataset('cdft_ff', data=ff, dtype=np.float64, chunks=True)
-    eta = cdft_n2v0(chkf, wfntyp)
-    chkf.create_dataset('cdft_eta', data=eta, dtype=np.float64, chunks=True)
+        lrf_a, lrf_b = cdft_n0v2(chkf, chkf['wfntyp'][()])
+        ff_a, ff_b = cdft_n1v1(chkf, chkf['wfntyp'][()])
+        eta_aa, eta_ab, eta_ba, eta_bb = cdft_n2v0(chkf, chkf['wfntyp'][()])
 
-    chkf.close()
+        chkf['cdft_lrf_a'][:, :] = lrf_a
+        chkf['cdft_ff_a'][:, :] = ff_a
+        chkf['cdft_eta_aa'][:, :] = eta_aa
+        if chkf['wfntyp'][()] == b'U':
+            chkf['cdft_lrf_b'][:, :] = lrf_b
+            chkf['cdft_ff_b'][:, :] = ff_b
+            chkf['cdft_eta_ab'][:, :] = eta_ab
+            chkf['cdft_eta_ba'][:, :] = eta_ba
+            chkf['cdft_eta_bb'][:, :] = eta_bb
 
-    return lrf, ff, eta
+        chkf.close()
+    comm.Barrier()
+
+    return 0
 
 
 def wfn_info(erifile, mf, dfa, part):
@@ -1273,17 +1338,23 @@ def wfn_info(erifile, mf, dfa, part):
     chkf.create_dataset("dfa_xx", shape=(), dtype=np.float64)
     chkf.create_dataset("dfa_fxc", shape=(npts) if nocc_b is None else (npts, 3), dtype=np.float64) # LDA
     chkf.create_dataset("wgt", shape=(npts, natom), dtype=np.float64)
-    chkf.create_dataset("mocoef", shape=(nmo, nmo) if nocc_b is None else (2, nmo, nmo), dtype=np.float64)
-    chkf.create_dataset("moene", shape=(nmo) if nocc_b is None else (2, nmo), dtype=np.float64)
-    chkf.create_dataset("moocc", shape=(nmo) if nocc_b is None else (2, nmo), dtype=np.float64)
-    chkf.create_dataset("nocc", shape=() if nocc_b is None else (2,), dtype=np.int32)
-    chkf.create_dataset("nvir", shape=() if nocc_b is None else (2,), dtype=np.int32)
-    # degeneracy list
+    chkf.create_dataset("mocoef_a", shape=(nmo, nmo), dtype=np.float64)
+    chkf.create_dataset("moene_a", shape=(nmo), dtype=np.float64)
+    chkf.create_dataset("moocc_a", shape=(nmo), dtype=np.float64)
+    chkf.create_dataset("nocc_a", shape=(), dtype=np.int32)
+    chkf.create_dataset("nvir_a", shape=(), dtype=np.int32)
     chkf.create_dataset("degocc_a", shape=(nocc_a), dtype=np.int32)
     chkf.create_dataset("degvir_a", shape=(nvir_a), dtype=np.int32)
     if nocc_b and nvir_b is not None:
+        chkf.create_dataset("mocoef_b", shape=(nmo, nmo), dtype=np.float64)
+        chkf.create_dataset("moene_b", shape=(nmo), dtype=np.float64)
+        chkf.create_dataset("moocc_b", shape=(nmo), dtype=np.float64)
+        chkf.create_dataset("nocc_b", shape=(), dtype=np.int32)
+        chkf.create_dataset("nvir_b", shape=(), dtype=np.int32)
         chkf.create_dataset("degocc_b", shape=(nocc_b), dtype=np.int32)
         chkf.create_dataset("degvir_b", shape=(nvir_b), dtype=np.int32)
+
+
     # AO two-electron integral
     chkf.create_dataset("eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True)
     chkf.create_dataset("eri_buf", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True)
@@ -1300,17 +1371,17 @@ def wfn_info(erifile, mf, dfa, part):
     # mat_fukui
     chkf.create_dataset("mat_fukui_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
     if nocc_b and nvir_b is not None:
-        chkf.create_dataset("mat_fukui_ab", shape=(nmo, nocc_a, nvir_b), dtype=np.float64, chunks=True)
-        chkf.create_dataset("mat_fukui_ba", shape=(nmo, nocc_b, nvir_a), dtype=np.float64, chunks=True)
+        chkf.create_dataset("mat_fukui_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
+        chkf.create_dataset("mat_fukui_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
         chkf.create_dataset("mat_fukui_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
     # aom
     chkf.create_dataset("aom_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=True)
     if nocc_b and nvir_b is not None:
         chkf.create_dataset("aom_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=True)
     # ffaom
-    chkf.create_dataset("ffaom_a", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
+    chkf.create_dataset("ffaom_a", shape=(natom, nocc_a + nvir_a), dtype=np.float64, chunks=True)
     if nocc_b and nvir_b is not None:
-        chkf.create_dataset("ffaom_b", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
+        chkf.create_dataset("ffaom_b", shape=(natom, nocc_b + nvir_b), dtype=np.float64, chunks=True)
     # mat_eta
     chkf.create_dataset("mat_eta_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
     if nocc_b and nvir_b is not None:
@@ -1337,6 +1408,26 @@ def wfn_info(erifile, mf, dfa, part):
         chkf.create_dataset("mat_u_mk_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
         chkf.create_dataset("mat_u_mk_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=True)
         chkf.create_dataset("mat_u_mk_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=True)
+    # fmat
+    chkf.create_dataset("fmat_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=True)
+    if nocc_b and nvir_b is not None:
+        chkf.create_dataset("fmat_ab", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=True)
+        chkf.create_dataset("fmat_ba", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=True)
+        chkf.create_dataset("fmat_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=True)
+    # cdft_lrf
+    chkf.create_dataset("cdft_lrf_a", shape=(natom, natom), dtype=np.float64, chunks=True)
+    if nocc_b and nvir_b is not None:
+        chkf.create_dataset("cdft_lrf_b", shape=(natom, natom), dtype=np.float64, chunks=True)
+    # cdft_ff
+    chkf.create_dataset("cdft_ff_a", shape=(natom, nmo), dtype=np.float64, chunks=True)
+    if nocc_b and nvir_b is not None:
+        chkf.create_dataset("cdft_ff_b", shape=(natom, nmo), dtype=np.float64, chunks=True)
+    # cdft_eta
+    chkf.create_dataset("cdft_eta_aa", shape=(nmo, nmo), dtype=np.float64, chunks=True)
+    if nocc_b and nvir_b is not None:
+        chkf.create_dataset("cdft_eta_ab", shape=(nmo, nmo), dtype=np.float64, chunks=True)
+        chkf.create_dataset("cdft_eta_ba", shape=(nmo, nmo), dtype=np.float64, chunks=True)
+        chkf.create_dataset("cdft_eta_bb", shape=(nmo, nmo), dtype=np.float64, chunks=True)
 
     if rank == 0:
         chkf['natom'][()] = natom
@@ -1349,28 +1440,24 @@ def wfn_info(erifile, mf, dfa, part):
         if dfa[1] is None:
             chkf['dfa_xc'][()] = dfa[0]
         else:
-            chkf['dfa_xc'][:] = dfa[:2]
+            chkf['dfa_xc'][:] = dfa
         chkf['dfa_type'][()] = dfa[2]
         chkf['dfa_xx'][()] = dfa[3]
-        if nocc_b is None:
-            chkf['dfa_fxc'][:, ] = data['fxc']
-            chkf['mocoef'][:, :] = data['mocoef_a']
-            chkf['moene'][:] = data['moene_a']
-            chkf['moocc'][:] = data['moocc_a']
-            chkf['nocc'][()] = nocc_a
-            chkf['nvir'][()] = nvir_a
-        else:
-            chkf['dfa_fxc'][:, :] = data['fxc']
-            chkf['mocoef'][:, :, :] = np.array([data['mocoef_a'], data['mocoef_b']])
-            chkf['moene'][:, :] = np.array([data['moene_a'], data['moene_b']])
-            chkf['moocc'][:, :] = np.array([data['moocc_a'], data['moocc_b']])
-            chkf['nocc'][:] = np.array([nocc_a, nocc_b])
-            chkf['nvir'][:] = np.array([nvir_a, nvir_b])
-        chkf['weights'][:] = data['weights']
+        chkf['dfa_fxc'][...] = data['fxc'] # LDA
         chkf['wgt'][:, :] = data['wgt']
+        chkf['mocoef_a'][:, :] = data['mocoef_a']
+        chkf['moene_a'][:] = data['moene_a']
+        chkf['moocc_a'][:] = data['moocc_a']
+        chkf['nocc_a'][()] = nocc_a
+        chkf['nvir_a'][()] = nvir_a
         chkf['degocc_a'][:] = data['degocc_a']
         chkf['degvir_a'][:] = data['degvir_a']
         if nocc_b and nvir_b is not None:
+            chkf['mocoef_b'][:, :] = data['mocoef_b']
+            chkf['moene_b'][:] = data['moene_b']
+            chkf['moocc_b'][:] = data['moocc_b']
+            chkf['nocc_b'][()] = nocc_b
+            chkf['nvir_b'][()] = nvir_b
             chkf['degocc_b'][:] = data['degocc_b']
             chkf['degvir_b'][:] = data['degvir_b']
 
@@ -1394,10 +1481,12 @@ def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlati
 
     cdmft_kernel(mf.mol, erifile, memlimt=4000)
 
-    lrf = cdft_kernel(erifile, wfntyp)
+    cdft_kernel(erifile)
 
+    if rank == 0:
+        print("Normal termination of CDFT evaluation.")
 
-    return lrf
+    return 0
 
 
         
