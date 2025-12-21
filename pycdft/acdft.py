@@ -933,7 +933,7 @@ def mat_u_ms_mix(erifile):
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_ms_mix, dtype=np.float64)
 
     if rank == 0:
-        print(f"Rank {rank}: Starting to solve open shell U=MS type CP-SCF equation:")
+        print(f"Starting to solve open shell U=MS type CP-SCF equation:")
     comm.Barrier()
 
     for i in range(natm):
@@ -1015,7 +1015,7 @@ def mat_fmat(erifile):
         fukuimat(erifile, None, None, nocc_a, nvir_a, spin='ba')
         fukuimat(erifile, degocc_b, degvir_b, nocc_b, nvir_b, spin='bb')
 
-def cdmft_kernel(mol, erifile, memlimt=512):
+def cdmft_kernel(mol, erifile, memlimt):
     '''
     Kernel to compute the coupled-perturbed, Fukui and Hardness matrices from CDMFT
     '''
@@ -1466,7 +1466,7 @@ def wfn_info(erifile, mf, dfa, part):
     return 0
 
 
-def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlation, dft_type, alpha
+def eval_acdft(mf, dfa, filename, part='Hirshfeld', memlimt=1024): # dfa = exchange, correlation, dft_type, alpha
 
     # init chk file
     erifile = filename[:-4]+".h5"
@@ -1479,7 +1479,7 @@ def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlati
         print("Starting to compute CDFT matrices...")
     comm.Barrier()
 
-    cdmft_kernel(mf.mol, erifile, memlimt=4000)
+    cdmft_kernel(mf.mol, erifile, memlimt)
 
     cdft_kernel(erifile)
 
@@ -1487,11 +1487,5 @@ def eval_acdft(mf, dfa, filename, part='Hirshfeld'): # dfa = exchange, correlati
         print("Normal termination of CDFT evaluation.")
 
     return 0
-
-
-        
-    
-
-
 
 
