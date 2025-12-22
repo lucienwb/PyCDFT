@@ -1,11 +1,11 @@
 import h5py
 import time
 from mpi4py import MPI
-from scipy.linalg import pinv
-from scipy.sparse.linalg import LinearOperator, cg, cgs, gmres
-from pyscf import scf,gto,dft
-from numba import njit, prange
 import numpy as np
+from pyscf import scf,gto,dft
+from scipy.sparse.linalg import LinearOperator, cg, cgs, gmres
+# from scipy.linalg import pinv
+# from numba import njit, prange
 import pylibxc
 import aim
 
@@ -385,23 +385,21 @@ def add_fxc_aa(erifile, moval, fxc, weights, nocc, batch, spin='aa'):
     Co = moval[:, :nocc]
     Cv = moval[:, nocc:]
 
-    block_list = [t for t in range(0, nocc, batch)]
+    block_list = [(p, q) for p in range(0, nocc, batch) for q in range(0, nocc, batch)]
 
-    for idx, i0 in enumerate(block_list):
+    for idx, (i0, j0) in enumerate(block_list):
         if idx % size != rank:
             continue
         i1 = min(i0 + batch, nocc)
-        for j0 in range(i0, nocc, batch):
-            j1 = min(j0 + batch, nocc)
-            Co_i = Co[:, i0:i1]
-            Co_j = Co[:, j0:j1]
-            temp = coef * np.einsum('pi,pa,p,pj,pb,p->iajb',
+        j1 = min(j0 + batch, nocc)
+        Co_i = Co[:, i0:i1]
+        Co_j = Co[:, j0:j1]
+        temp = coef * np.einsum('pi,pa,p,pj,pb,p->iajb',
                              Co_i, Cv, fxc, Co_j, Cv, weights,
                              optimize=True)
         # Add, add transpose
         mat_cp[i0:i1, :, j0:j1, :] += temp
-        if i0 != j0:
-            mat_cp[j0:j1, :, i0:i1, :] += temp.transpose(2,3,0,1)
+
     comm.Barrier()
     chkf.close()
     return 0
@@ -415,23 +413,20 @@ def add_fxc_ab(erifile, moval_a, moval_b, fxc, weights, nocc_a, nocc_b, batch):
     Co_b = moval_b[:, :nocc_b]
     Cv_b = moval_b[:, nocc_b:]
 
-    block_list = [t for t in range(0, nocc_a, batch)]
+    block_list = [(p, q) for p in range(0, nocc_a, batch) for q in range(0, nocc_b, batch)]
 
-    for idx, i0 in enumerate(block_list):
+    for idx, (i0, j0) in enumerate(block_list):
         if idx % size != rank:
             continue
         i1 = min(i0 + batch, nocc_a)
-        for j0 in range(i0, nocc_a, batch):
-            j1 = min(j0 + batch, nocc_a)
-            Co_i_a = Co_a[:, i0:i1]
-            Co_j_b = Co_b[:, j0:j1]
-            temp = 2.0 * np.einsum('pi,pa,p,pj,pb,p->iajb',
-                            Co_i_a, Cv_a, fxc, Co_j_b, Cv_b, weights,
-                            optimize=True)
-        # Add, and transpose
+        j1 = min(j0 + batch, nocc_b)
+        Co_i_a = Co_a[:, i0:i1]
+        Co_j_b = Co_b[:, j0:j1]
+        temp = 2.0 * np.einsum('pi,pa,p,pj,pb,p->iajb',
+                        Co_i_a, Cv_a, fxc, Co_j_b, Cv_b, weights,
+                        optimize=True)
         mat_cp[i0:i1, :, j0:j1, :] += temp
-        if i0 != j0:
-            mat_cp[j0:j1, :, i0:i1, :] += temp.transpose(2,3,0,1)
+
     comm.Barrier()
     chkf.close()
     return 0
@@ -1273,6 +1268,7 @@ def wfn_info(erifile, mf, dfa, part):
             degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
             degocc_b = degvir_b = None
             fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin="unpolarized")
+            # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='unpolarized')
         elif wfntyp == 'U':
             moene_a, moene_b = mf.mo_energy
             mocoef_a, mocoef_b = mf.mo_coeff
@@ -1284,6 +1280,7 @@ def wfn_info(erifile, mf, dfa, part):
             degocc_a, degvir_a = get_degeneracy(moene_a, nocc_a, nvir_a)
             degocc_b, degvir_b = get_degeneracy(moene_b, nocc_b, nvir_b)
             fxc = eval_fxc_pyscf(mf, dfa[0], dfa[1], dfa[2], spin="polarized")
+            # fxc = eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin='polarized')
         elif wfntyp == 'RO':
             raise NotImplementedError("CDFT evaluation for RO wavefunction not implemented")
         else:
@@ -1353,7 +1350,6 @@ def wfn_info(erifile, mf, dfa, part):
         chkf.create_dataset("nvir_b", shape=(), dtype=np.int32)
         chkf.create_dataset("degocc_b", shape=(nocc_b), dtype=np.int32)
         chkf.create_dataset("degvir_b", shape=(nvir_b), dtype=np.int32)
-
 
     # AO two-electron integral
     chkf.create_dataset("eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=True)
@@ -1465,7 +1461,6 @@ def wfn_info(erifile, mf, dfa, part):
     chkf.close()
     return 0
 
-
 def eval_acdft(mf, dfa, filename, part='Hirshfeld', memlimt=1024): # dfa = exchange, correlation, dft_type, alpha
 
     # init chk file
@@ -1476,7 +1471,7 @@ def eval_acdft(mf, dfa, filename, part='Hirshfeld', memlimt=1024): # dfa = excha
     wfn_info(erifile, mf, dfa, part)
     
     if rank == 0:
-        print("Starting to compute CDFT matrices...")
+        print("Starting to compute CDMFT matrices...")
     comm.Barrier()
 
     cdmft_kernel(mf.mol, erifile, memlimt)
