@@ -1010,24 +1010,48 @@ def mat_fmat(erifile):
         fukuimat(erifile, None, None, nocc_a, nvir_a, spin='ba')
         fukuimat(erifile, degocc_b, degvir_b, nocc_b, nvir_b, spin='bb')
 
+def mat_eri(mol, erifile):
+
+    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
+    eri = chkf['eri']
+
+    bset = mol.ao_loc
+    nshl = len(bset) - 1
+    shl_blocks = np.array([(i0, j0, k0, l0) 
+                       for i0 in range(nshl) 
+                       for j0 in range(nshl)
+                       for k0 in range(nshl) 
+                       for l0 in range(nshl)], dtype=np.int32) 
+
+    for idx, (i0, j0, k0, l0) in enumerate(shl_blocks):
+        if idx % size != rank:
+            continue
+        istart, iend = bset[i0], bset[i0+1]
+        jstart, jend = bset[j0], bset[j0+1]
+        kstart, kend = bset[k0], bset[k0+1]
+        lstart, lend = bset[l0], bset[l0+1]
+        int2e_block = mol.intor('int2e', shls_slice=(i0, i0+1, j0, j0+1, k0, k0+1, l0, l0+1))
+        eri[istart:iend, jstart:jend, kstart:kend, lstart:lend] = int2e_block
+    comm.Barrier()
+    chkf.close()
+
+    return 0
+
 def cdmft_kernel(mol, erifile, memlimt):
     '''
     Kernel to compute the coupled-perturbed, Fukui and Hardness matrices from CDMFT
     '''
+    chkf = h5py.File(erifile, 'a', driver='mpio', comm=comm)
+    wfntyp = chkf['wfntyp'][()] # b'R', b'U', b'RO'
+    chkf.close()
+
+    time1 = time.time()
+    mat_eri(mol, erifile)
+    time2 = time.time()
     if rank == 0:
-        chkf = h5py.File(erifile, 'a')
-        wfntyp = chkf['wfntyp'][()] # b'R', b'U', b'RO'
-        time1 = time.time()
-        chkf["eri"][:, :, :, :] = mol.intor('int2e')
-        time2 = time.time()
-        print(f"ERI integral computation time: {time2 - time1:.2f} seconds")
-        chkf.close()
-    else:
-        wfntyp = None
-    wfntyp = comm.bcast(wfntyp, root=0)
+        print(f"Total ERI computation time: {time2 - time1:.2f} seconds")
     comm.Barrier()
     
-    # update: pqrs_aa, pqrs_ab, pqrs_bb
     time1 = time.time()
     ao2mo(erifile, memlimit=memlimt)
     time2 = time.time()
@@ -1463,6 +1487,7 @@ def wfn_info(erifile, mf, dfa, part):
 
 def eval_acdft(mf, dfa, filename, part='Hirshfeld', memlimt=1024): # dfa = exchange, correlation, dft_type, alpha
 
+    comm.Barrier()
     # init chk file
     erifile = filename[:-4]+".h5"
     chkf = h5py.File(erifile, 'w', driver="mpio", comm=comm)
