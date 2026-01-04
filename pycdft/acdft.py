@@ -283,65 +283,64 @@ def ao2mo(filename, memlimit):
 
 def mat_cp_add_jk(filename):
 
-    chkf = h5py.File(filename, 'a')
+    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
     alpha = chkf['dfa_xx'][()]
     nocc_a = chkf['nocc_a'][()]
     nmo = chkf['nmo'][()]
     if chkf['wfntyp'][()] == b'U':
         nocc_b = chkf['nocc_b'][()]
         nvir_b = chkf['nvir_b'][()]
+        coef = 2
     else:
         nocc_b = None
         nvir_b = None
-
-    if nocc_b is not None and nvir_b is not None:
-        coef = 2
-    else:
         coef = 4
 
-    batch_size = 10
-
-    chkf.create_dataset('eri_buf', shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(batch_size, nmo, nmo, nmo)) # change later to use less memory
+    chkf.create_dataset('eri_buf', shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo, nmo)) # change later to use less memory
     # Add J, K for alpha spin
     pqrs_aa = chkf['pqrs_aa']
     mat_cp_aa_full = chkf['eri_buf']
-    mat_cp_aa_full[...] = 0.0
-    for i_start in range(0, nmo, batch_size):
-        i_end = min(nmo, i_start + batch_size)
-        slab = pqrs_aa[i_start:i_end, :, :, :][...]
-        mat_cp_aa_full[i_start:i_end, :, :, :] = coef * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
+    for i in range(0, nmo):
+        if i % size != rank:
+            continue
+        slab = pqrs_aa[i:i+1, :, :, :]
+        mat_cp_aa_full[i, :, :, :] = coef * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
     # truncate pqrs to iajb
     mat_cp_aa = chkf['mat_cp_aa']
-    mat_cp_aa[...] = 0.0
-    for i_start in range(0, nocc_a, batch_size):
-        i_end = min(nocc_a, i_start + batch_size)
-        mat_cp_aa[i_start:i_end, :, :, :] = mat_cp_aa_full[i_start:i_end, nocc_a:, :nocc_a, nocc_a:][...]
+    for i in range(0, nocc_a):
+        if i % size != rank:
+            continue
+        mat_cp_aa[i, :, :, :] = mat_cp_aa_full[i, nocc_a:, :nocc_a, nocc_a:]
     if nocc_b is not None and nvir_b is not None:
         # Add J for mix spin
         pqrs_ab = chkf['pqrs_ab']
         mat_cp_ab_full = chkf['eri_buf']
-        for i_start in range(0, nmo, batch_size):
-            i_end = min(nmo, i_start + batch_size)
-            slab = pqrs_ab[i_start:i_end, :, :, :][...]
-            mat_cp_ab_full[i_start:i_end, :, :, :] = 2 * slab
+        for i in range(0, nmo):
+            if i % size != rank:
+                continue
+            mat_cp_ab_full[i, :, :, :] = 2 * pqrs_ab[i, :, :, :]
         # truncate pqrs to iajb
         mat_cp_ab = chkf['mat_cp_ab']
-        for i_start in range(0, nocc_a, batch_size):
-            i_end = min(nocc_a, i_start + batch_size)
-            mat_cp_ab[i_start:i_end, :, :, :] = mat_cp_ab_full[i_start:i_end, nocc_a:, :nocc_b, nocc_b:][...]
+        for i in range(0, nocc_a):
+            if i % size != rank:
+                continue
+            mat_cp_ab[i, :, :, :] = mat_cp_ab_full[i, nocc_a:, :nocc_b, nocc_b:]
         # Add J, K for beta spin
         pqrs_bb = chkf['pqrs_bb']
         mat_cp_bb_full = chkf['eri_buf']
         mat_cp_bb_full[...] = 0.0
-        for i_start in range(0, nmo, batch_size):
-            i_end = min(nmo, i_start + batch_size)
-            slab = pqrs_bb[i_start:i_end, :, :, :][...]
-            mat_cp_bb_full[i_start:i_end, :, :, :] = 2 * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
+        for i in range(0, nmo):
+            if i % size != rank:
+                continue
+            slab = pqrs_bb[i:i+1, :, :, :]
+            mat_cp_bb_full[i, :, :, :] = 2 * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
         # truncate pqrs to iajb
         mat_cp_bb = chkf['mat_cp_bb']
-        for i_start in range(0, nocc_b, batch_size):
-            i_end = min(nocc_b, i_start + batch_size)
-            mat_cp_bb[i_start:i_end, :, :, :] = mat_cp_bb_full[i_start:i_end, nocc_b:, :nocc_b, nocc_b:][...]
+        for i in range(0, nocc_b):
+            if i % size != rank:
+                continue
+            mat_cp_bb[i, :, :, :] = mat_cp_bb_full[i, nocc_b:, :nocc_b, nocc_b:]
+    comm.Barrier()
 
     del chkf['eri_buf']
     chkf.close()
@@ -349,7 +348,7 @@ def mat_cp_add_jk(filename):
 
 def mat_cp_add_epsilon(filename):
     # Open file
-    chkf = h5py.File(filename, 'a')
+    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
     nocc_a = chkf['nocc_a'][()]
     nvir_a = chkf['nvir_a'][()]
     moene_a = chkf['moene_a'][:]
@@ -365,6 +364,8 @@ def mat_cp_add_epsilon(filename):
     # Add energy difference to alpha spin
     mat_cp_aa = chkf['mat_cp_aa']
     for i in range(nocc_a):
+        if i % size != rank:
+            continue
         for a in range(nvir_a):
             tmp = mat_cp_aa[i, a, i, a]
             mat_cp_aa[i, a, i, a] = tmp + moene_a[nocc_a + a] - moene_a[i]
@@ -372,10 +373,12 @@ def mat_cp_add_epsilon(filename):
     if moene_b is not None:
         mat_cp_bb = chkf['mat_cp_bb']
         for i in range(nocc_b):
+            if i % size != rank:
+                continue
             for a in range(nvir_b):
                 tmp = mat_cp_bb[i, a, i, a]
                 mat_cp_bb[i, a, i, a] = tmp + moene_b[nocc_b + a] - moene_b[i]
-
+    comm.Barrier()
     chkf.close()
     return 0
 
@@ -1073,13 +1076,12 @@ def cdmft_kernel(mol, filename, memlimt):
         print(f"Total AO to MO transformation time: {time2 - time1:.2f} seconds")
     comm.Barrier()
 
-    ########### mat_cp construction ############ make it fully parallel later
+    dataio.mat_cp_create_raw(filename, mpi=True)
+    time1 = time.time()
+    mat_cp_add_jk(filename)
+    mat_cp_add_epsilon(filename)
+    time2 = time.time()
     if rank == 0:
-        time1 = time.time()
-        dataio.mat_cp_create_raw(filename, mpi=False)
-        mat_cp_add_jk(filename)
-        mat_cp_add_epsilon(filename)
-        time2 = time.time()
         print(f"RPA CP matrix construction time: {time2 - time1:.2f} seconds")
     comm.Barrier()
 
@@ -1090,7 +1092,6 @@ def cdmft_kernel(mol, filename, memlimt):
         print(f"DFA CP matrix construction time: {time2 - time1:.2f} seconds")
         dataio.mat_cp_compress_gzip(filename, mpi=False)
     comm.Barrier()
-    ########### mat_cp construction ############
 
     if rank == 0:
         dataio.mat_orbs_create_raw(filename, mpi=False)
