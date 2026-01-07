@@ -461,8 +461,12 @@ def mat_cp_add_fxc(filename, memlimit):
     chkf.close()
 
     batch_max = int(np.sqrt(0.8 * memlimit * 1024 * 1024 / 8 / nmo / nmo / 2))
-    batch_idl = nocc_a // size
+    if nocc_a < size:
+        batch_idl = nocc_a
+    else:
+        batch_idl = nocc_a // size
     batch_size = min(batch_max, batch_idl)
+    
     if rank == 0:
         print(f"  Using batch_size = {batch_size} / {nocc_a}")
 
@@ -966,7 +970,7 @@ def mat_u_ms_mix(filename):
     return 0
 
 def fukuimat(filename, degocc, degvir, nocc, nvir, spin):
-    '''
+    r'''
     Fukui matrix of the type: F_pp\sigma,ia\tau
     degocc, degvir: degeneracy of the occupied and virtual orbital of \sigma = \tau spin
     nocc, nvir: number of occupied and virtual orbital of \tau spin
@@ -1372,36 +1376,6 @@ def wfn_info(filename, mf, dfa, part):
         chkf.create_dataset("nvir_b", data=nvir_b, dtype=np.int32)
         chkf.create_dataset("degocc_b", data=degocc_b, dtype=np.int32)
         chkf.create_dataset("degvir_b", data=degvir_b, dtype=np.int32)
-    # # assign data
-    # chkf['wfntyp'][()] = wfntyp
-    # chkf['natom'][()] = natom
-    # chkf['aoval'][:, :] = aoval
-    # chkf['coords'][:, :] = coords
-    # chkf['weights'][:] = weights
-    # if dfa[1] is None:
-    #     chkf['dfa_xc'][()] = dfa[0]
-    # else:
-    #     chkf['dfa_xc'][:] = dfa
-    # chkf['dfa_type'][()] = dfa[2]
-    # chkf['dfa_xx'][()] = dfa[3]
-    # chkf['dfa_fxc'][...] = fxc # LDA
-    # chkf['wgt'][:, :] = wgt
-    # chkf['mocoef_a'][:, :] = mocoef_a
-    # chkf['moene_a'][:] = moene_a
-    # chkf['moocc_a'][:] = moocc_a
-    # chkf['nocc_a'][()] = nocc_a
-    # chkf['nvir_a'][()] = nvir_a
-    # chkf['nmo'][()] = nmo
-    # chkf['degocc_a'][:] = degocc_a
-    # chkf['degvir_a'][:] = degvir_a
-    # if nocc_b and nvir_b is not None:
-    #     chkf['mocoef_b'][:, :] = mocoef_b
-    #     chkf['moene_b'][:] = moene_b
-    #     chkf['moocc_b'][:] = moocc_b
-    #     chkf['nocc_b'][()] = nocc_b
-    #     chkf['nvir_b'][()] = nvir_b
-    #     chkf['degocc_b'][:] = degocc_b
-    #     chkf['degvir_b'][:] = degvir_b
 
     chkf.close()
     return 0
