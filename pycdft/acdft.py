@@ -1346,7 +1346,8 @@ def wfn_info(filename, mf, dfa, part):
     nmo = nocc_a + nvir_a
     npts = coords.shape[0]
 
-    chkf = h5py.File(filename, "a", driver="mpio", comm=comm)
+    comm.Barrier()
+    chkf = h5py.File(filename, "w", driver="mpio", comm=comm)
     str_dtype = h5py.string_dtype(encoding="utf-8", length=100)
 
     chkf.create_dataset("wfntyp", data=wfntyp, dtype=str_dtype)
@@ -1368,7 +1369,7 @@ def wfn_info(filename, mf, dfa, part):
     chkf.create_dataset("dfa_xx", data=dfa[3], dtype=np.float64)
     chkf.create_dataset("dfa_fxc", data=fxc, dtype=np.float64) # LDA
     
-    if nocc_b and nvir_b is not None:
+    if nocc_b is not None and nvir_b is not None:
         chkf.create_dataset("mocoef_b", data=mocoef_b, dtype=np.float64)
         chkf.create_dataset("moene_b", data=moene_b, dtype=np.float64)
         chkf.create_dataset("moocc_b", data=moocc_b, dtype=np.float64)
