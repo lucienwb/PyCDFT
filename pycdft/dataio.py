@@ -16,7 +16,7 @@ def eri_create_raw(filename, mpi=True):
     else:
         chkf = h5py.File(filename, 'a')
     nmo = chkf['nmo'][()]
-    chkf.create_dataset("eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo, nmo))
+    chkf.create_dataset("eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     chkf.close()
     t1 = time.time()
     if rank == 0:
@@ -47,10 +47,10 @@ def pqrs_create_raw(filename, mpi=True):
     else:
         chkf = h5py.File(filename, 'a')
     nmo = chkf['nmo'][()]
-    chkf.create_dataset("pqrs_aa", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo, nmo))
+    chkf.create_dataset("pqrs_aa", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     if chkf['wfntyp'][()] == b'U':
-        chkf.create_dataset("pqrs_ab", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo, nmo))
-        chkf.create_dataset("pqrs_bb", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo, nmo))
+        chkf.create_dataset("pqrs_ab", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
+        chkf.create_dataset("pqrs_bb", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     chkf.close()
     t1 = time.time()
     if rank == 0:
@@ -92,12 +92,12 @@ def mat_cp_create_raw(filename, mpi=True):
         chkf = h5py.File(filename, 'a')
     nocc_a = chkf['nocc_a'][()]
     nvir_a = chkf['nvir_a'][()]
-    chkf.create_dataset("mat_cp_aa", shape=(nocc_a, nvir_a, nocc_a, nvir_a), dtype=np.float64, chunks=(nocc_a, nvir_a, nocc_a, nvir_a))
+    chkf.create_dataset("mat_cp_aa", shape=(nocc_a, nvir_a, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nvir_a, nocc_a, nvir_a))
     if chkf['wfntyp'][()] == b'U':
         nocc_b = chkf['nocc_b'][()]
         nvir_b = chkf['nvir_b'][()]
-        chkf.create_dataset("mat_cp_ab", shape=(nocc_a, nvir_a, nocc_b, nvir_b), dtype=np.float64, chunks=(nocc_a, nvir_a, nocc_b, nvir_b))
-        chkf.create_dataset("mat_cp_bb", shape=(nocc_b, nvir_b, nocc_b, nvir_b), dtype=np.float64, chunks=(nocc_b, nvir_b, nocc_b, nvir_b))
+        chkf.create_dataset("mat_cp_ab", shape=(nocc_a, nvir_a, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_a, nocc_b, nvir_b))
+        chkf.create_dataset("mat_cp_bb", shape=(nocc_b, nvir_b, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_b, nocc_b, nvir_b))
     chkf.close()
     t1 = time.time()
     if rank == 0:
@@ -143,23 +143,23 @@ def mat_orbs_create_raw(filename, mpi=True):
     nmo = chkf['nmo'][()]
     nocc_a = chkf['nocc_a'][()]
     nvir_a = chkf['nvir_a'][()]
-    chkf.create_dataset("mat_fukui_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(nmo, nocc_a, nvir_a))
-    chkf.create_dataset("mat_eta_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(nmo, nocc_a, nvir_a))
+    chkf.create_dataset("mat_fukui_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
+    chkf.create_dataset("mat_eta_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     chkf.create_dataset("mat_eta_4f_aa", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo))
-    chkf.create_dataset("mat_eta_xx_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo))
+    chkf.create_dataset("mat_eta_xx_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     if chkf['wfntyp'][()] == b'U':
         nocc_b = chkf['nocc_b'][()]
         nvir_b = chkf['nvir_b'][()]
-        chkf.create_dataset("mat_fukui_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(nmo, nocc_b, nvir_b))
-        chkf.create_dataset("mat_fukui_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(nmo, nocc_a, nvir_a))
-        chkf.create_dataset("mat_fukui_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(nmo, nocc_b, nvir_b))
-        chkf.create_dataset("mat_eta_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(nmo, nocc_b, nvir_b))
-        chkf.create_dataset("mat_eta_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(nmo, nocc_a, nvir_a))
-        chkf.create_dataset("mat_eta_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(nmo, nocc_b, nvir_b))
+        chkf.create_dataset("mat_fukui_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
+        chkf.create_dataset("mat_fukui_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
+        chkf.create_dataset("mat_fukui_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
+        chkf.create_dataset("mat_eta_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
+        chkf.create_dataset("mat_eta_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
+        chkf.create_dataset("mat_eta_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
         chkf.create_dataset("mat_eta_4f_ab", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo))
         chkf.create_dataset("mat_eta_4f_ba", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo))
         chkf.create_dataset("mat_eta_4f_bb", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo))
-        chkf.create_dataset("mat_eta_xx_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo))
+        chkf.create_dataset("mat_eta_xx_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     chkf.close()
     t1 = time.time()
     if rank == 0:
@@ -261,13 +261,13 @@ def mat_aom_create_raw(filename, mpi=True):
     natom = chkf['natom'][()]
     nocc_a = chkf['nocc_a'][()]
     nvir_a = chkf['nvir_a'][()]
-    chkf.create_dataset("aom_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(natom, nocc_a, nvir_a))
-    chkf.create_dataset("ffaom_a", shape=(natom, nocc_a + nvir_a), dtype=np.float64, chunks=(natom, nocc_a + nvir_a))
+    chkf.create_dataset("aom_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
+    chkf.create_dataset("ffaom_a", shape=(natom, nocc_a + nvir_a), dtype=np.float64, chunks=(1, nocc_a + nvir_a))
     if chkf['wfntyp'][()] == b'U':
         nocc_b = chkf['nocc_b'][()]
         nvir_b = chkf['nvir_b'][()]
-        chkf.create_dataset("aom_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(natom, nocc_b, nvir_b))
-        chkf.create_dataset("ffaom_b", shape=(natom, nocc_b + nvir_b), dtype=np.float64, chunks=(natom, nocc_b + nvir_b))
+        chkf.create_dataset("aom_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
+        chkf.create_dataset("ffaom_b", shape=(natom, nocc_b + nvir_b), dtype=np.float64, chunks=(1, nocc_b + nvir_b))
     chkf.close()
     t1 = time.time()
     if rank == 0:
@@ -320,15 +320,15 @@ def mat_u_create_raw(filename, mpi=True):
     nmo = chkf['nmo'][()]
     nocc_a = chkf['nocc_a'][()]
     nvir_a = chkf['nvir_a'][()]
-    chkf.create_dataset("mat_u_ms_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(natom, nocc_a, nvir_a))
-    chkf.create_dataset("mat_u_mk_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(nmo, nocc_a, nvir_a))
+    chkf.create_dataset("mat_u_ms_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
+    chkf.create_dataset("mat_u_mk_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     if chkf['wfntyp'][()] == b'U':
         nocc_b = chkf['nocc_b'][()]
         nvir_b = chkf['nvir_b'][()]
-        chkf.create_dataset("mat_u_ms_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(natom, nocc_b, nvir_b))
-        chkf.create_dataset("mat_u_mk_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(nmo, nocc_b, nvir_b))
-        chkf.create_dataset("mat_u_mk_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(nmo, nocc_a, nvir_a))
-        chkf.create_dataset("mat_u_mk_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(nmo, nocc_b, nvir_b))
+        chkf.create_dataset("mat_u_ms_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
+        chkf.create_dataset("mat_u_mk_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
+        chkf.create_dataset("mat_u_mk_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
+        chkf.create_dataset("mat_u_mk_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
     chkf.close()
     t1 = time.time()
     if rank == 0:
@@ -389,11 +389,11 @@ def fmat_create_raw(filename, mpi=True):
     else:
         chkf = h5py.File(filename, 'a')
     nmo = chkf['nmo'][()]
-    chkf.create_dataset("fmat_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo))
+    chkf.create_dataset("fmat_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     if chkf['wfntyp'][()] == b'U':
-        chkf.create_dataset("fmat_ab", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo))
-        chkf.create_dataset("fmat_ba", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo))
-        chkf.create_dataset("fmat_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(nmo, nmo, nmo))
+        chkf.create_dataset("fmat_ab", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
+        chkf.create_dataset("fmat_ba", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
+        chkf.create_dataset("fmat_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     chkf.close()
     t1 = time.time()
     if rank == 0:
