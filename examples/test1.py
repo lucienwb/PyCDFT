@@ -3,11 +3,11 @@ from pyscf import scf,gto,dft
 from mpi4py import MPI
 import os
 import sys
-sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/archive')
 sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
 sys.path.insert(1, '/home/binn/Github/PyCDFT/pycdft')
 import acdft
 import fileio
+import dataio
 
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
@@ -72,7 +72,7 @@ if rank ==0:
     mol.symmetry = False
     mol.build()
 
-    mf = dft.KS(mol)
+    mf = dft.UKS(mol)
     mf.xc = 'blyp'
     mf.damp = 0.6
     mf.level_shift = 0.6
@@ -80,12 +80,10 @@ if rank ==0:
     mf.max_cycle = 200
     mf.chkfile = filename
     mf.kernel()
-else:
-    mf = None
-mf = comm.bcast(mf, root=0)
+    dataio.wfn_info(filename, mf, dfa, part='MBIS')
 comm.Barrier()
 
-acdft.eval_acdft(mf, dfa, filename, part='MBIS')
+acdft.eval_acdft(filename)
 
 # fileio.fukui_cube_file(filename, window=1, grid_point=(50,50,50), delta=5)
 # fileio.lrf_pc_cube_file(filename, atomlist=np.arange(mol.natm), grid_point=(50,50,50), delta=5)

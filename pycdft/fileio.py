@@ -261,12 +261,12 @@ def fukui_cube_file(chkname, window=3, grid_point=(50,50,50), delta=5):
     cubegrid = gen_cube(mol, grid_point=grid_point, delta=delta)
     chkf = h5py.File(chkname, 'a')
 
-    if chkf['wfntyp'][()] == b'R':
-        nocc_a = chkf['nocc_a'][()]
-        nvir_a = chkf['nvir_a'][()]
+    if chkf['scf/wfntyp'][()] == b'R':
+        nocc_a = chkf['scf/nocc_a'][()]
+        nvir_a = chkf['scf/nvir_a'][()]
         nmo = nocc_a + nvir_a
-        mocoef = chkf['mocoef_a'][:, :]
-        u_mk = chkf['mat_u_mk_aa'][:, :, :]
+        mocoef = chkf['scf/mocoef_a'][:, :]
+        u_mk = chkf['mat/u_mk_aa'][:, :, :]
         aoval = dft.numint.eval_ao(mol, cubegrid)
         moval = np.dot(aoval, mocoef)
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_a], moval[:, nocc_a:])
@@ -285,40 +285,40 @@ def fukui_cube_file(chkname, window=3, grid_point=(50,50,50), delta=5):
             cube_file(mol, 'fukui_a_'+str(idx)+'.cub', fukui_a[:, idx], grid_point=grid_point, delta=delta)
             count += 1
 
-    if chkf['wfntyp'][()] == b'U':
-        nocc_a = chkf['nocc_a'][()]
-        nvir_a = chkf['nvir_a'][()]
-        nocc_b = chkf['nocc_b'][()]
-        nvir_b = chkf['nvir_b'][()]
+    if chkf['scf/wfntyp'][()] == b'U':
+        nocc_a = chkf['scf/nocc_a'][()]
+        nvir_a = chkf['scf/nvir_a'][()]
+        nocc_b = chkf['scf/nocc_b'][()]
+        nvir_b = chkf['scf/nvir_b'][()]
         nmo = nocc_a + nvir_a
         aoval = dft.numint.eval_ao(mol, cubegrid)
 
         # alpha fukui function
-        mocoef = chkf['mocoef_a'][:, :]
+        mocoef = chkf['scf/mocoef_a'][:, :]
         moval = np.dot(aoval, mocoef)
         orbsqur = moval**2
 
-        u_mk = chkf['mat_u_mk_aa'][:, :, :]
+        u_mk = chkf['mat/u_mk_aa'][:, :, :]
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_a], moval[:, nocc_a:])
         fukui_a = orbsqur - np.einsum('pij, kij->kp', u_mk, orbprod)
 
-        u_mk = chkf['mat_u_mk_ab'][:, :, :]
-        mocoef = chkf['mocoef_b'][:, :]
+        u_mk = chkf['mat/u_mk_ab'][:, :, :]
+        mocoef = chkf['scf/mocoef_b'][:, :]
         moval = np.dot(aoval, mocoef)
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_b], moval[:, nocc_b:])
         fukui_a -= np.einsum('pij, kij->kp', u_mk, orbprod)
 
         # beta fukui function
-        mocoef = chkf['mocoef_b'][:, :]
+        mocoef = chkf['scf/mocoef_b'][:, :]
         moval = np.dot(aoval, mocoef)
         orbsqur = moval**2
 
-        u_mk = chkf['mat_u_mk_bb'][:, :, :]
+        u_mk = chkf['mat/u_mk_bb'][:, :, :]
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_b], moval[:, nocc_b:])
         fukui_b = orbsqur - np.einsum('pij, kij->kp', u_mk, orbprod)
 
-        u_mk = chkf['mat_u_mk_ba'][:, :, :]
-        mocoef = chkf['mocoef_a'][:, :]
+        u_mk = chkf['mat/u_mk_ba'][:, :, :]
+        mocoef = chkf['scf/mocoef_a'][:, :]
         moval = np.dot(aoval, mocoef)
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_a], moval[:, nocc_a:])
         fukui_b -= np.einsum('pij, kij->kp', u_mk, orbprod)
@@ -357,10 +357,10 @@ def lrf_pc_cube_file(filename, atomlist, grid_point=(50,50,50), delta=5):
 
     chkf = h5py.File(filename, 'a')
 
-    if chkf['wfntyp'][()] == b'R':
-        nocc_a = chkf['nocc_a'][()]
-        uu = chkf['mat_u_ms_a'][:]
-        mocoef = chkf['mocoef_a'][:, :]
+    if chkf['scf/wfntyp'][()] == b'R':
+        nocc_a = chkf['scf/nocc_a'][()]
+        uu = chkf['mat/u_ms_a'][:]
+        mocoef = chkf['scf/mocoef_a'][:, :]
         moval = dft.numint.eval_ao(mol, cubegrid)
         moval = np.dot(moval, mocoef)
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_a], moval[:, nocc_a:])
@@ -369,19 +369,19 @@ def lrf_pc_cube_file(filename, atomlist, grid_point=(50,50,50), delta=5):
         for atm in atomlist:
             cube_file(mol, 'lrf_pc_a_'+str(atm)+'.cub', lrf_a[atm], grid_point=grid_point, delta=delta)
     
-    if chkf['wfntyp'][()] == b'U':
-        nocc_a = chkf['nocc_a'][()]
-        nocc_b = chkf['nocc_b'][()]
+    if chkf['scf/wfntyp'][()] == b'U':
+        nocc_a = chkf['scf/nocc_a'][()]
+        nocc_b = chkf['scf/nocc_b'][()]
         # alpha lrf
-        uu = chkf['mat_u_ms_a'][:]
-        mocoef = chkf['mocoef_a'][:, :]
+        uu = chkf['mat/u_ms_a'][:]
+        mocoef = chkf['scf/mocoef_a'][:, :]
         moval = dft.numint.eval_ao(mol, cubegrid)
         moval = np.dot(moval, mocoef)
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_a], moval[:, nocc_a:])
         lrf_a = -2 * np.einsum('pij,qij->pq', uu, orbprod)
         # beta lrf
-        uu = chkf['mat_u_ms_b'][:]
-        mocoef = chkf['mocoef_b'][:, :]
+        uu = chkf['mat/u_ms_b'][:]
+        mocoef = chkf['scf/mocoef_b'][:, :]
         moval = dft.numint.eval_ao(mol, cubegrid)
         moval = np.dot(moval, mocoef)
         orbprod = np.einsum('pi,pj->pij', moval[:, :nocc_b], moval[:, nocc_b:])
@@ -401,11 +401,11 @@ def lrf_fp_cube_file(filename, position, grid_point=(50,50,50), delta=5):
     cubegrid = gen_cube(mol, grid_point=grid_point, delta=delta)
 
     chkf = h5py.File(filename, 'a')
-    if chkf['wfntyp'][()] == b'R':
-        nocc_a = chkf['nocc_a'][()]
+    if chkf['scf/wfntyp'][()] == b'R':
+        nocc_a = chkf['scf/nocc_a'][()]
 
-        mat_cp = chkf['mat_cp_aa'][:]
-        mocoef_a = chkf['mocoef_a'][:, :]
+        mat_cp = chkf['mat/cp_aa'][:]
+        mocoef_a = chkf['scf/mocoef_a'][:, :]
 
         moval = dft.numint.eval_ao(mol, cubegrid)
         moval = np.dot(moval, mocoef_a)
