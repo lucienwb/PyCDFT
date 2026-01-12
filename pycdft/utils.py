@@ -143,3 +143,7 @@ def eval_fxc_old(mf, exchange, correlation, dfa_type, spin='unpolarized'):
     fxc = fxc  # (spin, v2rho2)
 
     return fxc
+
+
+
+

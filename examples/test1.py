@@ -7,7 +7,6 @@ sys.path.insert(1, '/Users/binwang/Documents/GitHub/PyCDFT/pycdft')
 sys.path.insert(1, '/home/binn/Github/PyCDFT/pycdft')
 import acdft
 import fileio
-import dataio
 
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
@@ -80,7 +79,7 @@ if rank ==0:
     mf.max_cycle = 200
     mf.chkfile = filename
     mf.kernel()
-    dataio.wfn_info(filename, mf, dfa, part='MBIS')
+    fileio.wfn_info(filename, mf, dfa, part='MBIS')
 comm.Barrier()
 
 acdft.eval_acdft(filename)

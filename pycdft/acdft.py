@@ -112,7 +112,7 @@ def ao2mo_mpi(filename, mocoef_a, mocoef_b, batch_mo, batch_ao, stype):
 
 def ao2mo(filename, memlimit):
 
-    dataio.pqrs_create_raw(filename, mpi=True)
+    dataio.pqrs_create_raw(filename)
 
     chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
     nmo = chkf['scf/nmo'][()]
@@ -136,9 +136,7 @@ def ao2mo(filename, memlimit):
         ao2mo_mpi(filename, mocoef_b, mocoef_b, batch_mo, batch_ao, stype='bb')
     comm.Barrier()
 
-    if rank == 0:
-        dataio.pqrs_compress_gzip(filename, mpi=False)
-    comm.Barrier()
+    dataio.pqrs_compress_gzip(filename)
     return 0
 
 def mat_cp_add_jk(filename):
@@ -891,23 +889,17 @@ def mat_eri(filename):
     mol = lib.chkfile.load_mol(filename)
     bset = mol.ao_loc
     nshl = len(bset) - 1
-    shl_blocks = np.array([(i0, j0) for i0 in range(nshl) 
-                                    for j0 in range(nshl)], dtype=np.int32) 
+    shl_blocks = np.array([(i0, j0) for i0 in range(nshl) for j0 in range(nshl)], dtype=np.int32) 
 
-    dataio.eri_create_raw(filename, shl_blocks, bset, mpi=True)
-
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = h5py.File(f'{filename[:-3]}_rank{rank}.h5', 'a')
 
     for idx, (i0, j0) in enumerate(shl_blocks):
         if idx % size != rank:
             continue
-        chkf[f'mat/eri_{idx}'][:, :, :, :] = mol.intor('int2e', shls_slice=(i0, i0+1, j0, j0+1, 0, nshl, 0, nshl))
+        chkf.create_dataset(f'eri_{idx}', data=mol.intor('int2e', shls_slice=(i0, i0+1, j0, j0+1, 0, nshl, 0, nshl)))
     comm.Barrier()
-    chkf.close()
 
-    if rank == 0:
-        dataio.eri_compress_gzip(filename, shl_blocks, bset, mpi=False)
-    comm.Barrier()
+    dataio.eri_compress_gzip(filename, shl_blocks, bset)
     return 0
 
 def cdmft_kernel(filename, memlimt):
@@ -925,7 +917,7 @@ def cdmft_kernel(filename, memlimt):
     if rank == 0:
         print(f"Total ERI computation time: {time2 - time1:.2f} seconds")
     comm.Barrier()
-
+    assert 1==2
     time1 = time.time()
     ao2mo(filename, memlimit=memlimt)
     time2 = time.time()
@@ -933,7 +925,7 @@ def cdmft_kernel(filename, memlimt):
         print(f"Total AO to MO transformation time: {time2 - time1:.2f} seconds")
     comm.Barrier()
 
-    dataio.mat_cp_create_raw(filename, mpi=True)
+    dataio.mat_cp_create_raw(filename)
     time1 = time.time()
     mat_cp_add_jk(filename)
     mat_cp_add_epsilon(filename)
@@ -946,26 +938,26 @@ def cdmft_kernel(filename, memlimt):
     mat_cp_add_fxc(filename, memlimit=memlimt)
     time2 = time.time()
     if rank == 0:
-        print(f"DFA CP matrix construction time: {time2 - time1:.2f} seconds")
-        dataio.mat_cp_compress_gzip(filename, mpi=False)
+        print(f"DFA CP matrix construction time: {time2 - time1:.2f} seconds")   
     comm.Barrier()
+    dataio.mat_cp_compress_gzip(filename)
 
     if rank == 0:
-        dataio.mat_orbs_create_raw(filename, mpi=False)
+        dataio.mat_orbs_create_raw(filename)
         time1 = time.time()
         mat_orbs(filename)
         time2 = time.time()
         print(f"Orbital matrices construction time: {time2 - time1:.2f} seconds")
-        dataio.mat_orbs_compress_gzip(filename, mpi=False)
-        dataio.mat_aom_create_raw(filename, mpi=False)
+        dataio.mat_orbs_compress_gzip(filename)
+        dataio.mat_aom_create_raw(filename)
         time1 = time.time()
         mat_aom(filename)
         time2 = time.time()
         print(f"Atomic overlap matrices construction time: {time2 - time1:.2f} seconds")
-        dataio.mat_aom_compress_gzip(filename, mpi=False)
+        dataio.mat_aom_compress_gzip(filename)
     comm.Barrier()
 
-    dataio.mat_u_create_raw(filename, mpi=True)
+    dataio.mat_u_create_raw(filename)
     time1 = time.time()
     if wfntyp == b'U':
         mat_u_ms_mix(filename)
@@ -976,16 +968,16 @@ def cdmft_kernel(filename, memlimt):
     time2 = time.time()
     if rank == 0:
         print(f"U matrix from CP-SCF equation solving time: {time2 - time1:.2f} seconds")
-        dataio.mat_u_compress_gzip(filename, mpi=False)
+        dataio.mat_u_compress_gzip(filename)
     comm.Barrier()
 
     if rank == 0:
-        dataio.fmat_create_raw(filename, mpi=False)
+        dataio.fmat_create_raw(filename)
         time1 = time.time()
         mat_fmat(filename)
         time2 = time.time()
         print(f"Fukui matrix construction time: {time2 - time1:.2f} seconds")
-        dataio.fmat_compress_gzip(filename, mpi=False)
+        dataio.fmat_compress_gzip(filename)
         # mat_lrm(filename) # to be implemented
 
     comm.Barrier()
@@ -1159,8 +1151,8 @@ def cdft_kernel(filename):
 
 def eval_acdft(filename, memlimt=512): # dfa = exchange, correlation, dft_type, alpha
 
-    comm.Barrier()
-    
+    dataio.mpi_temp_files(filename)
+
     if rank == 0:
         print("Starting to compute CDMFT matrices...")
     comm.Barrier()
