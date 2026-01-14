@@ -9,72 +9,51 @@ size = comm.Get_size()
 
 compress_level = 6
 
-def mpi_temp_files(filename):
-    if rank != 0:
-        return 0
-    for i in range(size):
-        f = h5py.File(f'{filename[:-3]}_rank{i}.h5', 'w')
-        f.close()
-    comm.Barrier()
-    return 0
+def eri_create_raw(filename, shl_blocks, bset, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
 
-def eri_create_raw(filename, shl_blocks, bset):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
     for idx, (i0, j0) in enumerate(shl_blocks):
         istart, iend = bset[i0], bset[i0+1]
         jstart, jend = bset[j0], bset[j0+1]
         chkf.create_dataset(f"mat/eri_{idx}", shape=(iend-istart, jend-jstart, bset[-1], bset[-1]), dtype=np.float64, chunks=(iend-istart, jend-jstart, bset[-1], bset[-1]))
     chkf.close()
-    t1 = time.time()
-    print(f"ERI dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
+
     return 0
 
-def eri_compress_gzip(filename, shl_blocks, bset):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def eri_compress_gzip(filename, shl_blocks, bset, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     eri_gzip = chkf.create_dataset("mat/eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo), compression="gzip", compression_opts=compress_level) 
     
     for idx, (i0, j0) in enumerate(shl_blocks):
-        idx_rank = idx % size
         istart, iend = bset[i0], bset[i0+1]
         jstart, jend = bset[j0], bset[j0+1]
-        with h5py.File(f'{filename[:-3]}_rank{idx_rank}.h5', 'a') as f:
-            eri_gzip[istart:iend, jstart:jend, :, :] = f[f"eri_{idx}"][:, :, :, :]
-            del f[f"eri_{idx}"]
-
+        eri = chkf[f"mat/eri_{idx}"]
+        eri_gzip[istart:iend, jstart:jend, :, :] = eri[:, :, :, :]
+        del chkf[f"mat/eri_{idx}"]
+        chkf.flush()
     chkf.close()
-    t1 = time.time()
-    print(f"ERI dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def pqrs_create_raw(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
+def pqrs_create_raw(filename, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     chkf.create_dataset("mat/pqrs_aa", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     if chkf['scf/wfntyp'][()] == b'U':
         chkf.create_dataset("mat/pqrs_ab", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
         chkf.create_dataset("mat/pqrs_bb", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     chkf.close()
-    t1 = time.time()
-    print(f"pqrs dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def pqrs_compress_gzip(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def pqrs_compress_gzip(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
     pqrs_aa_gzip = chkf.create_dataset('mat/pqrs_aa_gzip', shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo), compression="gzip", compression_opts=compress_level)
@@ -94,16 +73,13 @@ def pqrs_compress_gzip(filename):
         del chkf['mat/pqrs_bb']
         chkf.move('mat/pqrs_bb_gzip', 'mat/pqrs_bb')
     chkf.close()
-    t1 = time.time()
-    print(f"pqrs dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_cp_create_raw(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
+def mat_cp_create_raw(filename, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
     chkf.create_dataset("mat/cp_aa", shape=(nocc_a, nvir_a, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nvir_a, nocc_a, nvir_a))
@@ -113,15 +89,10 @@ def mat_cp_create_raw(filename):
         chkf.create_dataset("mat/cp_ab", shape=(nocc_a, nvir_a, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_a, nocc_b, nvir_b))
         chkf.create_dataset("mat/cp_bb", shape=(nocc_b, nvir_b, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_b, nocc_b, nvir_b))
     chkf.close()
-    t1 = time.time()
-    print(f"mat_cp dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_cp_compress_gzip(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def mat_cp_compress_gzip(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')  
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
@@ -144,16 +115,13 @@ def mat_cp_compress_gzip(filename):
         del chkf['mat/cp_bb']
         chkf.move('mat/cp_bb_gzip', 'mat/cp_bb')
     chkf.close()
-    t1 = time.time()
-    print(f"mat_cp dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_orbs_create_raw(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
+def mat_orbs_create_raw(filename, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
@@ -175,15 +143,10 @@ def mat_orbs_create_raw(filename):
         chkf.create_dataset("mat/eta_4f_bb", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo))
         chkf.create_dataset("mat/eta_xx_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     chkf.close()
-    t1 = time.time()
-    print(f"mat_orbs dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_orbs_compress_gzip(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def mat_orbs_compress_gzip(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     nocc_a = chkf['scf/nocc_a'][()]
@@ -262,16 +225,13 @@ def mat_orbs_compress_gzip(filename):
         del chkf['mat/eta_xx_bb']
         chkf.move('mat/eta_xx_bb_gzip', 'mat/eta_xx_bb')
     chkf.close()
-    t1 = time.time()
-    print(f"mat_orbs dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_aom_create_raw(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
+def mat_aom_create_raw(filename, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
@@ -283,15 +243,10 @@ def mat_aom_create_raw(filename):
         chkf.create_dataset("mat/aom_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
         chkf.create_dataset("mat/ffaom_b", shape=(natom, nocc_b + nvir_b), dtype=np.float64, chunks=(1, nocc_b + nvir_b))
     chkf.close()
-    t1 = time.time()
-    print(f"mat_aom dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_aom_compress_gzip(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def mat_aom_compress_gzip(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nocc_a = chkf['scf/nocc_a'][()]
@@ -321,15 +276,13 @@ def mat_aom_compress_gzip(filename):
         chkf.move('mat/ffaom_b_gzip', 'mat/ffaom_b')
     chkf.close()
     t1 = time.time()
-    print(f"mat_aom dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_u_create_raw(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
+def mat_u_create_raw(filename, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
     nocc_a = chkf['scf/nocc_a'][()]
@@ -344,15 +297,10 @@ def mat_u_create_raw(filename):
         chkf.create_dataset("mat/u_mk_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
         chkf.create_dataset("mat/u_mk_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
     chkf.close()
-    t1 = time.time()
-    print(f"mat_u dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def mat_u_compress_gzip(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def mat_u_compress_gzip(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')  
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
@@ -392,16 +340,13 @@ def mat_u_compress_gzip(filename):
         del chkf['mat/u_mk_bb']
         chkf.move('mat/u_mk_bb_gzip', 'mat/u_mk_bb')
     chkf.close()
-    t1 = time.time()
-    print(f"mat_u dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
     
-def fmat_create_raw(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
-    chkf = h5py.File(filename, 'a')
+def fmat_create_raw(filename, mpi=True):
+    if mpi == True:
+        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    else:
+        chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     chkf.create_dataset("mat/fmat_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     if chkf['scf/wfntyp'][()] == b'U':
@@ -410,14 +355,10 @@ def fmat_create_raw(filename):
         chkf.create_dataset("mat/fmat_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     chkf.close()
     t1 = time.time()
-    print(f"fmat dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def fmat_compress_gzip(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def fmat_compress_gzip(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
     fmat_aa_gzip = chkf.create_dataset('mat/fmat_aa_gzip', shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo), compression="gzip", compression_opts=compress_level)
@@ -442,15 +383,10 @@ def fmat_compress_gzip(filename):
         del chkf['mat/fmat_bb']
         chkf.move('mat/fmat_bb_gzip', 'mat/fmat_bb')
     chkf.close()
-    t1 = time.time()
-    print(f"fmat dataset compression time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
-def cdft_create_compress(filename):
-    if rank != 0:
-        return 0
-    t0 = time.time()
+def cdft_create_compress(filename, mpi=False):
+    assert mpi == False
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
@@ -464,9 +400,6 @@ def cdft_create_compress(filename):
         chkf.create_dataset("cdft/eta_ba", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo), compression="gzip", compression_opts=compress_level)
         chkf.create_dataset("cdft/eta_bb", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo), compression="gzip", compression_opts=compress_level)
     chkf.close()
-    t1 = time.time()
-    print(f"cdft dataset creation time: {t1 - t0:.2f} seconds")
-    comm.Barrier()
     return 0
 
 
