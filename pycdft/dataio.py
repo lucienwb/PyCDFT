@@ -9,33 +9,26 @@ size = comm.Get_size()
 
 compress_level = 6
 
-def eri_create_raw(filename, shl_blocks, bset, mpi=True):
+def eri_create_raw(filename, mpi=True):
     if mpi == True:
         chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
     else:
         chkf = h5py.File(filename, 'a')
-
-    for idx, (i0, j0) in enumerate(shl_blocks):
-        istart, iend = bset[i0], bset[i0+1]
-        jstart, jend = bset[j0], bset[j0+1]
-        chkf.create_dataset(f"mat/eri_{idx}", shape=(iend-istart, jend-jstart, bset[-1], bset[-1]), dtype=np.float64, chunks=(iend-istart, jend-jstart, bset[-1], bset[-1]))
+    nmo = chkf['scf/nmo'][()]
+    chkf.create_dataset("mat/eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     chkf.close()
-
     return 0
 
-def eri_compress_gzip(filename, shl_blocks, bset, mpi=False):
+def eri_compress_gzip(filename, mpi=False):
     assert mpi == False
-    chkf = h5py.File(filename, 'a')
+    chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
-    eri_gzip = chkf.create_dataset("mat/eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo), compression="gzip", compression_opts=compress_level) 
-    
-    for idx, (i0, j0) in enumerate(shl_blocks):
-        istart, iend = bset[i0], bset[i0+1]
-        jstart, jend = bset[j0], bset[j0+1]
-        eri = chkf[f"mat/eri_{idx}"]
-        eri_gzip[istart:iend, jstart:jend, :, :] = eri[:, :, :, :]
-        del chkf[f"mat/eri_{idx}"]
-        chkf.flush()
+    eri = chkf["mat/eri"]
+    eri_gzip = chkf.create_dataset("mat/eri_gzip", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo), compression="gzip", compression_opts=compress_level)
+    for i in range(nmo):
+        eri_gzip[i, :, :, :] = eri[i, :, :, :]
+    del chkf["mat/eri"]
+    chkf.move("mat/eri_gzip", "mat/eri")
     chkf.close()
     return 0
 

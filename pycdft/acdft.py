@@ -3,7 +3,7 @@ import time
 from mpi4py import MPI
 import numpy as np
 from pyscf import scf, gto, dft, lib
-from scipy.sparse.linalg import LinearOperator, cg, cgs, gmres
+from scipy.sparse.linalg import LinearOperator, cg, gmres, minres
 # from scipy.linalg import pinv
 # from numba import njit, prange
 import dataio
@@ -602,12 +602,50 @@ def mat_orbs(filename):
 
     return 0
 
+def cg_prec_pure(fp):
+    nocc_a = fp['scf/nocc_a'][()]
+    nvir_a = fp['scf/nvir_a'][()]
+    mat_cp = fp['mat/cp_aa']
+
+    prec = np.zeros((nocc_a * nvir_a,), dtype=np.float64)
+    for i in range(nocc_a):
+        for a in range(nvir_a):
+            prec[i * nvir_a + a] = mat_cp[i, a, i, a]
+    prec = 1.0 / prec
+    return prec
+
+def cg_prec_mix(fp):
+    nocc_a = fp['scf/nocc_a'][()]
+    nvir_a = fp['scf/nvir_a'][()]
+    nocc_b = fp['scf/nocc_b'][()]
+    nvir_b = fp['scf/nvir_b'][()]
+    mat_cp_aa = fp['mat/cp_aa']
+    mat_cp_bb = fp['mat/cp_bb']
+
+    prec = np.zeros((nocc_a * nvir_a + nocc_b * nvir_b), dtype=np.float64)
+    for i in range(nocc_a):
+        for a in range(nvir_a):
+            prec[i * nvir_a + a] = mat_cp_aa[i, a, i, a]
+    for i in range(nocc_b):
+        for a in range(nvir_b):
+            prec[nocc_a * nvir_a + i * nvir_b + a] = mat_cp_bb[i, a, i, a]
+    prec = 1.0 / prec
+    return prec
+
 def mat_u_mk_pure(filename):
     chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+
     mat_cp = chkf['mat/cp_aa']
     mat_fukui = chkf['mat/fukui_aa']
     nmo, nocc, nvir = mat_fukui.shape
     mat_u_mk_aa = chkf['mat/u_mk_aa']
+
+    prec = cg_prec_pure(chkf)
+
+    def apply_prec(v):
+        return prec * v
+
+    prec_op = LinearOperator((nocc * nvir, nocc * nvir), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
     def matvec_mk_pure(x_1d):
@@ -622,7 +660,7 @@ def mat_u_mk_pure(filename):
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_mk_pure, dtype=np.float64)
 
     if rank == 0:
-        print(f"Starting to solve close shell U=MK type CP-SCF equation:")
+        print(f"Starting to solve close shell MU=K type CP-SCF equation:")
     comm.Barrier()
 
     for i in range(nmo):
@@ -631,7 +669,7 @@ def mat_u_mk_pure(filename):
         print(f"  Rank {rank}: Orbital {i+1} / {nmo}")
         rhs = mat_fukui[i].astype(np.float64).ravel()
 
-        sol, info = cg(op, rhs, atol=1e-8, maxiter=800)
+        sol, info = cg(op, rhs, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=800)
         
         if info > 0:
             print(f"    [!] Rank {rank}: Orbital {i+1} CG not converged after {info} iter")
@@ -662,6 +700,13 @@ def mat_u_mk_mix(filename):
     mat_u_mk_ba = chkf['mat/u_mk_ba']
     mat_u_mk_bb = chkf['mat/u_mk_bb']
 
+    prec = cg_prec_mix(chkf)
+
+    def apply_prec(v):
+        return prec * v
+    
+    prec_op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=apply_prec, dtype=np.float64)
+
     # define conjugate gradient method
     def matvec_mk_mix(x_1d):
         x_2d_a = x_1d[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
@@ -689,7 +734,7 @@ def mat_u_mk_mix(filename):
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_mk_mix, dtype=np.float64)
 
     if rank == 0:
-        print(f"Starting to solve open shell U=MK type CP-SCF equation:")
+        print(f"Starting to solve open shell MU=K type CP-SCF equation:")
     comm.Barrier()
 
     for i in range(nmo):
@@ -703,17 +748,17 @@ def mat_u_mk_mix(filename):
         rhs2_b = mat_fukui_bb[i].astype(np.float64)
         rhs2 = np.concatenate((rhs2_a.ravel(), rhs2_b.ravel()))
 
-        sol1, info1 = cg(op, rhs1, atol=1e-8, maxiter=1000) # cg, cgs, gmres
-        sol2, info2 = cg(op, rhs2, atol=1e-8, maxiter=1000) # cg, cgs, gmres
+        sol1, info1 = cg(op, rhs1, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=1000)
+        sol2, info2 = cg(op, rhs2, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=1000)
 
         if info1 > 0:
             print(f"    [!] Rank {rank}: Orbtial {i+1} CG not converged for alpha spin after {info1} iter")
         if info2 > 0:
-            print(f"    [!] Rank {rank}: Orbtial {i+1} CG not converged for beta spin after {info1} iter")
+            print(f"    [!] Rank {rank}: Orbtial {i+1} CG not converged for beta spin after {info2} iter")
         if info1 < 0:
             print(f"    [!] Rank {rank}: Orbtial {i+1} CG failed for alpha spin (info={info1})")
         if info2 < 0:
-            print(f"    [!] Rank {rank}: Orbtial {i+1} CG failed for beta spin (info={info1})")
+            print(f"    [!] Rank {rank}: Orbtial {i+1} CG failed for beta spin (info={info2})")
         
         mat_u_mk_aa[i] = sol1[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
         mat_u_mk_ab[i] = sol1[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
@@ -731,6 +776,13 @@ def mat_u_ms_pure(filename):
     natm, nocc, nvir = aom.shape
     mat_u_ms_a = chkf['mat/u_ms_a']
 
+    prec = cg_prec_pure(chkf)
+
+    def apply_prec(v):
+        return prec * v
+    
+    prec_op = LinearOperator((nocc * nvir, nocc * nvir), matvec=apply_prec, dtype=np.float64)
+
     # define conjugate gradient method
     def matvec_ms_pure(x_1d):
         x_2d = x_1d.reshape(nocc, nvir)
@@ -744,7 +796,7 @@ def mat_u_ms_pure(filename):
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_ms_pure, dtype=np.float64)
 
     if rank == 0:
-        print(f"Starting to solve close shell U=MS type CP-SCF equation:")
+        print(f"Starting to solve close shell MU=S type CP-SCF equation:")
     comm.Barrier()
 
     for i in range(natm):
@@ -753,7 +805,7 @@ def mat_u_ms_pure(filename):
         print(f"  Rank {rank}: Atom {i+1} / {natm}")
         rhs = aom[i].astype(np.float64).ravel()
 
-        sol, info = cg(op, rhs, atol=1e-8, maxiter=1000)
+        sol, info = cg(op, rhs, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=1000)
         
         if info > 0:
             print(f"    [!] Rank {rank}: Atom {i+1} CG not converged after {info} iter")
@@ -776,6 +828,13 @@ def mat_u_ms_mix(filename):
     natm, nocc_b, nvir_b = aom_b.shape
     mat_u_ms_a = chkf['mat/u_ms_a']
     mat_u_ms_b = chkf['mat/u_ms_b']
+
+    prec = cg_prec_mix(chkf)
+
+    def apply_prec(v):
+        return prec * v
+    
+    prec_op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
     def matvec_ms_mix(x_1d):
@@ -804,7 +863,7 @@ def mat_u_ms_mix(filename):
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_ms_mix, dtype=np.float64)
 
     if rank == 0:
-        print(f"Starting to solve open shell U=MS type CP-SCF equation:")
+        print(f"Starting to solve open shell MU=S type CP-SCF equation:")
     comm.Barrier()
 
     for i in range(natm):
@@ -815,7 +874,7 @@ def mat_u_ms_mix(filename):
         rhs_b = aom_b[i].astype(np.float64)
         rhs = np.concatenate((rhs_a.ravel(), rhs_b.ravel()))
 
-        sol, info = cg(op, rhs, atol=1e-8, maxiter=1000) # cg, cgs, gmres
+        sol, info = cg(op, rhs, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=1000)
 
         if info > 0:
             print(f"    [!] Rank {rank}: Atom {i+1} CG not converged after {info} iter")
@@ -894,19 +953,21 @@ def mat_eri(filename):
     shl_blocks = np.array([(i0, j0) for i0 in range(nshl) 
                                     for j0 in range(nshl)], dtype=np.int32) 
 
-    dataio.eri_create_raw(filename, shl_blocks, bset, mpi=True)
+    dataio.eri_create_raw(filename, mpi=True)
 
     chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
 
     for idx, (i0, j0) in enumerate(shl_blocks):
         if idx % size != rank:
             continue
-        chkf[f'mat/eri_{idx}'][:, :, :, :] = mol.intor('int2e', shls_slice=(i0, i0+1, j0, j0+1, 0, nshl, 0, nshl))
+        istart, iend = bset[i0], bset[i0+1]
+        jstart, jend = bset[j0], bset[j0+1]
+        chkf[f'mat/eri'][istart:iend, jstart:jend, :, :] = mol.intor('int2e', shls_slice=(i0, i0+1, j0, j0+1, 0, nshl, 0, nshl))
     comm.Barrier()
     chkf.close()
 
     if rank == 0:
-        dataio.eri_compress_gzip(filename, shl_blocks, bset, mpi=False)
+        dataio.eri_compress_gzip(filename, mpi=False)
     comm.Barrier()
     return 0
 
