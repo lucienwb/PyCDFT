@@ -9,18 +9,18 @@ size = comm.Get_size()
 
 compress_level = 6
 
-def eri_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def eri_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     chkf.create_dataset("mat/eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     chkf.close()
     return 0
 
-def eri_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def eri_compress_gzip(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
     eri = chkf["mat/eri"]
@@ -32,11 +32,10 @@ def eri_compress_gzip(filename, mpi=False):
     chkf.close()
     return 0
 
-def pqrs_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def pqrs_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     chkf.create_dataset("mat/pqrs_aa", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
     if chkf['scf/wfntyp'][()] == b'U':
@@ -45,8 +44,9 @@ def pqrs_create_raw(filename, mpi=True):
     chkf.close()
     return 0
 
-def pqrs_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def pqrs_compress_gzip(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
     pqrs_aa_gzip = chkf.create_dataset('mat/pqrs_aa_gzip', shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo), compression="gzip", compression_opts=compress_level)
@@ -68,11 +68,10 @@ def pqrs_compress_gzip(filename, mpi=False):
     chkf.close()
     return 0
 
-def mat_cp_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def mat_cp_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
     chkf.create_dataset("mat/cp_aa", shape=(nocc_a, nvir_a, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nvir_a, nocc_a, nvir_a))
@@ -84,8 +83,9 @@ def mat_cp_create_raw(filename, mpi=True):
     chkf.close()
     return 0
 
-def mat_cp_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def mat_cp_compress_gzip(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')  
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
@@ -110,11 +110,10 @@ def mat_cp_compress_gzip(filename, mpi=False):
     chkf.close()
     return 0
 
-def mat_orbs_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def mat_orbs_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
@@ -138,8 +137,9 @@ def mat_orbs_create_raw(filename, mpi=True):
     chkf.close()
     return 0
 
-def mat_orbs_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def mat_orbs_compress_gzip(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     nocc_a = chkf['scf/nocc_a'][()]
@@ -220,11 +220,10 @@ def mat_orbs_compress_gzip(filename, mpi=False):
     chkf.close()
     return 0
 
-def mat_aom_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def mat_aom_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nocc_a = chkf['scf/nocc_a'][()]
     nvir_a = chkf['scf/nvir_a'][()]
@@ -238,8 +237,9 @@ def mat_aom_create_raw(filename, mpi=True):
     chkf.close()
     return 0
 
-def mat_aom_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def mat_aom_compress_gzip(filename):
+    if rank != 0:   
+        return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nocc_a = chkf['scf/nocc_a'][()]
@@ -271,11 +271,10 @@ def mat_aom_compress_gzip(filename, mpi=False):
     t1 = time.time()
     return 0
 
-def mat_u_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def mat_u_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
     nocc_a = chkf['scf/nocc_a'][()]
@@ -292,8 +291,9 @@ def mat_u_create_raw(filename, mpi=True):
     chkf.close()
     return 0
 
-def mat_u_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def mat_u_compress_gzip(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')  
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
@@ -335,11 +335,10 @@ def mat_u_compress_gzip(filename, mpi=False):
     chkf.close()
     return 0
     
-def fmat_create_raw(filename, mpi=True):
-    if mpi == True:
-        chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    else:
-        chkf = h5py.File(filename, 'a')
+def fmat_create_raw(filename):
+    if rank != 0:
+        return 0
+    chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
     chkf.create_dataset("mat/fmat_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     if chkf['scf/wfntyp'][()] == b'U':
@@ -350,8 +349,9 @@ def fmat_create_raw(filename, mpi=True):
     t1 = time.time()
     return 0
 
-def fmat_compress_gzip(filename, mpi=False):
-    assert mpi == False
+def fmat_compress_gzip(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
     fmat_aa_gzip = chkf.create_dataset('mat/fmat_aa_gzip', shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo), compression="gzip", compression_opts=compress_level)
@@ -378,8 +378,9 @@ def fmat_compress_gzip(filename, mpi=False):
     chkf.close()
     return 0
 
-def cdft_create_compress(filename, mpi=False):
-    assert mpi == False
+def cdft_create_compress(filename):
+    if rank != 0:
+        return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
@@ -395,7 +396,17 @@ def cdft_create_compress(filename, mpi=False):
     chkf.close()
     return 0
 
-
+def cdmft_create_raw_all(filename):
+    if rank != 0:
+        return 0
+    eri_create_raw(filename)
+    pqrs_create_raw(filename)
+    mat_cp_create_raw(filename)
+    mat_orbs_create_raw(filename)
+    mat_aom_create_raw(filename)
+    mat_u_create_raw(filename)
+    fmat_create_raw(filename)
+    return 0
 
 
 

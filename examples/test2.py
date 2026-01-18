@@ -5,4 +5,4 @@ import acdft
 
 filename = 'molecule.h5'
 
-acdft.eval_acdft(filename, memlimt=512)
+acdft.eval_acdft(filename, memlimit=512)
