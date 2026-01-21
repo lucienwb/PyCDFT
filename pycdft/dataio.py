@@ -72,12 +72,12 @@ def mat_cp_create_raw(filename):
     if rank != 0:
         return 0
     chkf = h5py.File(filename, 'a')
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     chkf.create_dataset("mat/cp_aa", shape=(nocc_a, nvir_a, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nvir_a, nocc_a, nvir_a))
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         chkf.create_dataset("mat/cp_ab", shape=(nocc_a, nvir_a, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_a, nocc_b, nvir_b))
         chkf.create_dataset("mat/cp_bb", shape=(nocc_b, nvir_b, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_b, nocc_b, nvir_b))
     chkf.close()
@@ -87,16 +87,16 @@ def mat_cp_compress_gzip(filename):
     if rank != 0:
         return 0
     chkf = h5py.File(filename, 'a')  
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     mat_cp_aa_gzip = chkf.create_dataset('mat/cp_aa_gzip', shape=(nocc_a, nvir_a, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nvir_a, nocc_a, nvir_a), compression="gzip", compression_opts=compress_level)
     for i in range(nocc_a):
         mat_cp_aa_gzip[i, :, :, :] = chkf['mat/cp_aa'][i, :, :, :]
     del chkf['mat/cp_aa']
     chkf.move('mat/cp_aa_gzip', 'mat/cp_aa')
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         mat_cp_ab_gzip = chkf.create_dataset('mat/cp_ab_gzip', shape=(nocc_a, nvir_a, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nvir_a, nocc_b, nvir_b), compression="gzip", compression_opts=compress_level)
         for i in range(nocc_a):
             mat_cp_ab_gzip[i, :, :, :] = chkf['mat/cp_ab'][i, :, :, :]
@@ -115,15 +115,15 @@ def mat_orbs_create_raw(filename):
         return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     chkf.create_dataset("mat/fukui_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     chkf.create_dataset("mat/eta_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     chkf.create_dataset("mat/eta_4f_aa", shape=(nmo, nmo), dtype=np.float64, chunks=(nmo, nmo))
     chkf.create_dataset("mat/eta_xx_aa", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         chkf.create_dataset("mat/fukui_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
         chkf.create_dataset("mat/fukui_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
         chkf.create_dataset("mat/fukui_bb", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
@@ -142,8 +142,8 @@ def mat_orbs_compress_gzip(filename):
         return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     mat_fukui_aa_gzip = chkf.create_dataset('mat/fukui_aa_gzip', shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a), compression="gzip", compression_opts=compress_level)
     for i in range(nmo):
         mat_fukui_aa_gzip[i, :, :] = chkf['mat/fukui_aa'][i, :, :]
@@ -165,8 +165,8 @@ def mat_orbs_compress_gzip(filename):
     del chkf['mat/eta_xx_aa']
     chkf.move('mat/eta_xx_aa_gzip', 'mat/eta_xx_aa')
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         mat_fukui_ab_gzip = chkf.create_dataset('mat/fukui_ab_gzip', shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b), compression="gzip", compression_opts=compress_level)
         for i in range(nmo):
             mat_fukui_ab_gzip[i, :, :] = chkf['mat/fukui_ab'][i, :, :]
@@ -225,13 +225,13 @@ def mat_aom_create_raw(filename):
         return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     chkf.create_dataset("mat/aom_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     chkf.create_dataset("mat/ffaom_a", shape=(natom, nocc_a + nvir_a), dtype=np.float64, chunks=(1, nocc_a + nvir_a))
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         chkf.create_dataset("mat/aom_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
         chkf.create_dataset("mat/ffaom_b", shape=(natom, nocc_b + nvir_b), dtype=np.float64, chunks=(1, nocc_b + nvir_b))
     chkf.close()
@@ -242,8 +242,8 @@ def mat_aom_compress_gzip(filename):
         return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     aom_a_gzip = chkf.create_dataset('mat/aom_a_gzip', shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a), compression="gzip", compression_opts=compress_level)
     for i in range(natom):
         aom_a_gzip[i, :, :] = chkf['mat/aom_a'][i, :, :]
@@ -255,8 +255,8 @@ def mat_aom_compress_gzip(filename):
     del chkf['mat/ffaom_a']
     chkf.move('mat/ffaom_a_gzip', 'mat/ffaom_a')
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         aom_b_gzip = chkf.create_dataset('mat/aom_b_gzip', shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b), compression="gzip", compression_opts=compress_level)
         for i in range(natom):
             aom_b_gzip[i, :, :] = chkf['mat/aom_b'][i, :, :]
@@ -277,13 +277,13 @@ def mat_u_create_raw(filename):
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     chkf.create_dataset("mat/u_ms_a", shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     chkf.create_dataset("mat/u_mk_aa", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         chkf.create_dataset("mat/u_ms_b", shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
         chkf.create_dataset("mat/u_mk_ab", shape=(nmo, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b))
         chkf.create_dataset("mat/u_mk_ba", shape=(nmo, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a))
@@ -297,8 +297,8 @@ def mat_u_compress_gzip(filename):
     chkf = h5py.File(filename, 'a')  
     natom = chkf['scf/natom'][()]
     nmo = chkf['scf/nmo'][()]
-    nocc_a = chkf['scf/nocc_a'][()]
-    nvir_a = chkf['scf/nvir_a'][()]
+    nocc_a = len(chkf['scf/occ_a'][()])
+    nvir_a = len(chkf['scf/vir_a'][()])
     mat_u_ms_a_gzip = chkf.create_dataset('mat/u_ms_a_gzip', shape=(natom, nocc_a, nvir_a), dtype=np.float64, chunks=(1, nocc_a, nvir_a), compression="gzip", compression_opts=compress_level)
     for i in range(natom):
         mat_u_ms_a_gzip[i, :, :] = chkf['mat/u_ms_a'][i, :, :]
@@ -310,8 +310,8 @@ def mat_u_compress_gzip(filename):
     del chkf['mat/u_mk_aa']
     chkf.move('mat/u_mk_aa_gzip', 'mat/u_mk_aa')
     if chkf['scf/wfntyp'][()] == b'U':
-        nocc_b = chkf['scf/nocc_b'][()]
-        nvir_b = chkf['scf/nvir_b'][()]
+        nocc_b = len(chkf['scf/occ_b'][()])
+        nvir_b = len(chkf['scf/vir_b'][()])
         mat_u_ms_b_gzip = chkf.create_dataset('mat/u_ms_b_gzip', shape=(natom, nocc_b, nvir_b), dtype=np.float64, chunks=(1, nocc_b, nvir_b), compression="gzip", compression_opts=compress_level)
         for i in range(natom):
             mat_u_ms_b_gzip[i, :, :] = chkf['mat/u_ms_b'][i, :, :]
@@ -346,7 +346,6 @@ def fmat_create_raw(filename):
         chkf.create_dataset("mat/fmat_ba", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
         chkf.create_dataset("mat/fmat_bb", shape=(nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo))
     chkf.close()
-    t1 = time.time()
     return 0
 
 def fmat_compress_gzip(filename):

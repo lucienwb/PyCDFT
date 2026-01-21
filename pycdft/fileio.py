@@ -14,22 +14,21 @@ def wfn_info(filename, mf, dfa, part):
         mocoef_b = None
         moocc_a = mf.mo_occ
         moocc_b = None
-        nocc_a = np.count_nonzero(moocc_a == 2.0)
-        nvir_a = np.count_nonzero(moocc_a == 0.0)
-        nocc_b = nvir_b = None
-        degocc_a, degvir_a = utils.get_degeneracy(moene_a, nocc_a, nvir_a)
-        degocc_b = degvir_b = None
+        occ_a = np.where(moocc_a == 2.0)[0]
+        vir_a = np.where(moocc_a == 0.0)[0]
+        occ_b = vir_b = None
+        degmo_a = utils.get_degeneracy(moene_a)
         fxc = utils.eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin="unpolarized")
     elif wfntyp == 'U':
         moene_a, moene_b = mf.mo_energy
         mocoef_a, mocoef_b = mf.mo_coeff
         moocc_a, moocc_b = mf.mo_occ
-        nocc_a = np.count_nonzero(moocc_a == 1.0)
-        nvir_a = np.count_nonzero(moocc_a == 0.0)
-        nocc_b = np.count_nonzero(moocc_b == 1.0)
-        nvir_b = np.count_nonzero(moocc_b == 0.0)
-        degocc_a, degvir_a = utils.get_degeneracy(moene_a, nocc_a, nvir_a)
-        degocc_b, degvir_b = utils.get_degeneracy(moene_b, nocc_b, nvir_b)
+        occ_a = np.where(moocc_a == 1.0)[0]
+        vir_a = np.where(moocc_a == 0.0)[0]
+        occ_b = np.where(moocc_b == 1.0)[0]
+        vir_b = np.where(moocc_b == 0.0)[0]
+        degmo_a = utils.get_degeneracy(moene_a)
+        degmo_b = utils.get_degeneracy(moene_b)
         fxc = utils.eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin="polarized")
     elif wfntyp == 'RO':
         raise NotImplementedError("CDFT evaluation for RO wavefunction not implemented")
@@ -40,7 +39,7 @@ def wfn_info(filename, mf, dfa, part):
     aoval = dft.numint.eval_ao(mf.mol, coords)
     wgt = aim.get_aimweights(mf, part)
     natom = mf.mol.natm
-    nmo = nocc_a + nvir_a
+    nmo = len(moene_a)
 
     chkf = h5py.File(filename, "a")
     if 'scf' in chkf:
@@ -63,24 +62,22 @@ def wfn_info(filename, mf, dfa, part):
     chkf.create_dataset("scf/mocoef_a", data=mocoef_a, dtype=np.float64)
     chkf.create_dataset("scf/moene_a", data=moene_a, dtype=np.float64)
     chkf.create_dataset("scf/moocc_a", data=moocc_a, dtype=np.float64)
-    chkf.create_dataset("scf/nocc_a", data=nocc_a, dtype=np.int32)
-    chkf.create_dataset("scf/nvir_a", data=nvir_a, dtype=np.int32)
+    chkf.create_dataset("scf/occ_a", data=occ_a, dtype=np.int32)
+    chkf.create_dataset("scf/vir_a", data=vir_a, dtype=np.int32)
     chkf.create_dataset("scf/nmo", data=nmo, dtype=np.int32)
-    chkf.create_dataset("scf/degocc_a", data=degocc_a, dtype=np.int32)
-    chkf.create_dataset("scf/degvir_a", data=degvir_a, dtype=np.int32)
+    chkf.create_dataset("scf/degmo_a", data=degmo_a, dtype=np.int32)
     chkf.create_dataset("scf/dfa_xc", data=dfa[0] if dfa[1] is None else dfa[:2], dtype=str_dtype)
     chkf.create_dataset("scf/dfa_type", data=dfa[2], dtype=str_dtype)
     chkf.create_dataset("scf/dfa_xx", data=dfa[3], dtype=np.float64)
     chkf.create_dataset("scf/dfa_fxc", data=fxc, dtype=np.float64) # LDA
     
-    if nocc_b is not None and nvir_b is not None:
+    if occ_b is not None and vir_b is not None:
         chkf.create_dataset("scf/mocoef_b", data=mocoef_b, dtype=np.float64)
         chkf.create_dataset("scf/moene_b", data=moene_b, dtype=np.float64)
         chkf.create_dataset("scf/moocc_b", data=moocc_b, dtype=np.float64)
-        chkf.create_dataset("scf/nocc_b", data=nocc_b, dtype=np.int32)
-        chkf.create_dataset("scf/nvir_b", data=nvir_b, dtype=np.int32)
-        chkf.create_dataset("scf/degocc_b", data=degocc_b, dtype=np.int32)
-        chkf.create_dataset("scf/degvir_b", data=degvir_b, dtype=np.int32)
+        chkf.create_dataset("scf/occ_b", data=occ_b, dtype=np.int32)
+        chkf.create_dataset("scf/vir_b", data=vir_b, dtype=np.int32)
+        chkf.create_dataset("scf/degmo_b", data=degmo_b, dtype=np.int32)
 
     chkf.close()
     return 0

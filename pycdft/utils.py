@@ -11,57 +11,25 @@ def check_wfn_type(mf):
     else:
         return "R"
 
-def get_degeneracy(moene, nocc, nvir, th=1e-4):
-    degocc = np.zeros(nocc)
-    degvir = np.zeros(nvir)
-    # degeneracy occupied
-    for i in range(0 , nocc):
+def get_degeneracy(moene, th=1e-4):
+    nmo = len(moene)
+    degmo = np.zeros(nmo)
+    # get degeneracy 
+    for i in range(nmo):
         dd = 0
-        for j in range(nocc - i):
-            if abs(moene[nocc - 1 - i] - moene[nocc - 1 - i - j]) < th:
-                dd += 1
-            else:
-                break
-        degocc[nocc - 1 - i] = dd
-    # degeneracy virtual
-    for i in range(nocc, nocc + nvir):
-        dd = 1
-        for j in range(i + 1, nocc + nvir):
+        for j in range(i, nmo):
             if abs(moene[i] - moene[j]) < th:
                 dd += 1
             else:
                 break
-        degvir[i - nocc] = dd
+        degmo[i] = dd
     # sort degeneracy occupied
-    for i in range(nocc - 1, -1, -1):
-        val = degocc[i]
+    for i in range(nmo):
+        val = degmo[i]
         if val >= 2:
             count = int(val) - 1
-            start = max(i - count, 0)
-            degocc[start:i] = 0.0
-    # sort degeneracy virtual
-    for i in range(nvir):
-        val = degvir[i]
-        if val >= 2:
-            count = int(val) - 1
-            end = min(i + count + 1, nvir)
-            degvir[i + 1:end] = 0.0
-    return degocc, degvir
-
-def get_degeneracy_f(moene, nocc, nmo, th = 1e-4):
-    deghomo = 0
-    deglumo = 0
-    for i in np.flip(np.arange(nocc)):
-        if abs(moene[i] - moene[nocc - 1]) < th:
-            deghomo += 1
-        else:
-            break
-    for i in np.arange(nmo)[nocc:]:
-        if abs(moene[i] - moene[nocc]) < th:
-            deglumo += 1
-        else:
-            break
-    return deghomo, deglumo
+            degmo[i+1:i+1+count] = 0.0
+    return degmo
 
 def eval_fxc(mf, exchange, correlation, dfa_type, spin='unpolarized'):
     # return eval_fxc_old(mf, exchange, correlation, dfa_type, spin)
