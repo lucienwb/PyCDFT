@@ -88,28 +88,25 @@ def ao2mo_block(filename, mocoef_a, mocoef_b, batch_mo, batch_ao, stype):
     pqrs = chkf[f'mat/pqrs_{stype}']
 
     t0 = time.time()
-    pq_blocks = [(p0, q0) for p0 in range(0, nmo, batch_mo) for q0 in range(0, nmo, batch_mo)]
-    for idx, (p0, q0) in enumerate(pq_blocks):
+    pq_blocks = np.array([(p, min(p + batch_mo, nmo), q, min(q + batch_mo, nmo)) 
+                          for p in range(0, nmo, batch_mo) for q in range(0, nmo, batch_mo)])
+    ij_blocks = np.array([(i, min(i + batch_ao, nao)) for i in range(0, nao, batch_ao)])
+    
+    for idx, (p0, p1, q0, q1) in enumerate(pq_blocks):
         if idx % size != rank:
             continue
-        p1 = min(p0 + batch_mo, nmo)
-        q1 = min(q0 + batch_mo, nmo)
         pqrs_block = np.zeros((p1 - p0, q1 - q0, nmo, nmo))
         # ---------- (i,j) -> (p,q) ----------
-        for i0 in range(0, nao, batch_ao):
-            i1 = min(i0 + batch_ao, nao)
+        for (i0, i1) in ij_blocks:
             Ci = mocoef_a[i0:i1, p0:p1]    # (i,p)
-            for j0 in range(0, nao, batch_ao):
-                j1 = min(j0 + batch_ao, nao)
+            for (j0, j1) in ij_blocks:
                 Cj = mocoef_a[j0:j1, q0:q1]  # (j,q)
                 eri_ij = ijkl[i0:i1, j0:j1, :, :]  # (i,j,k,l)
                 pqkl = np.einsum("ijkl,ip,jq->pqkl", eri_ij, Ci, Cj, optimize=True)
                 # ---------- (k,l) -> (r,s) ----------
-                for k0 in range(0, nao, batch_ao):
-                    k1 = min(k0 + batch_ao, nao)
+                for (k0, k1) in ij_blocks:
                     Ck = mocoef_b[k0:k1, :]  # (k,r)
-                    for l0 in range(0, nao, batch_ao):
-                        l1 = min(l0 + batch_ao, nao)
+                    for (l0, l1) in ij_blocks:
                         Cl = mocoef_b[l0:l1, :]  # (l,s)
                         pqrs_block += np.einsum("pqkl,kr,ls->pqrs", pqkl[:, :, k0:k1, l0:l1], Ck, Cl, optimize=True)
         # update final block
@@ -269,18 +266,16 @@ def add_fxc_aa(filename, moval, fxc, weights, occ, vir, batch, spin='aa'):
     Co = moval[:, occ]
     Cv = moval[:, vir]
 
-    block_list = [(p, q) for p in range(0, nocc, batch) for q in range(0, nocc, batch)]
+    block_list = np.array([(p, min(p + batch, nocc), q, min(q + batch, nocc))
+                        for p in range(0, nocc, batch) for q in range(0, nocc, batch)])
 
-    for idx, (i0, j0) in enumerate(block_list):
+    for idx, (i0, i1, j0, j1) in enumerate(block_list):
         if idx % size != rank:
             continue
-        i1 = min(i0 + batch, nocc)
-        j1 = min(j0 + batch, nocc)
         Co_i = Co[:, i0:i1]
         Co_j = Co[:, j0:j1]
         temp = coef * np.einsum('pi,pa,p,pj,pb,p->iajb',
-                             Co_i, Cv, fxc, Co_j, Cv, weights,
-                             optimize=True)
+                             Co_i, Cv, fxc, Co_j, Cv, weights, optimize=True)
         # Add, add transpose
         mat_cp[i0:i1, :, j0:j1, :] += temp
 
@@ -298,13 +293,12 @@ def add_fxc_ab(filename, moval_a, moval_b, fxc, weights, occ_a, vir_a, occ_b, vi
     Co_b = moval_b[:, occ_b]
     Cv_b = moval_b[:, vir_b]
 
-    block_list = [(p, q) for p in range(0, nocc_a, batch) for q in range(0, nocc_b, batch)]
+    block_list = np.array([(p, min(p + batch, nocc_a), q, min(q + batch, nocc_b))
+                        for p in range(0, nocc_a, batch) for q in range(0, nocc_b, batch)])
 
-    for idx, (i0, j0) in enumerate(block_list):
+    for idx, (i0, i1, j0, j1) in enumerate(block_list):
         if idx % size != rank:
             continue
-        i1 = min(i0 + batch, nocc_a)
-        j1 = min(j0 + batch, nocc_b)
         Co_i_a = Co_a[:, i0:i1]
         Co_j_b = Co_b[:, j0:j1]
         temp = 2.0 * np.einsum('pi,pa,p,pj,pb,p->iajb',
@@ -359,7 +353,7 @@ def mat_cp_add_fxc(filename, memlimit):
         add_fxc_ab(filename, moval_a, moval_b, fxc[:,1], weights, occ_a, vir_a, occ_b, vir_b, batch_size)
         add_fxc_aa(filename, moval_b, fxc[:,2], weights, occ_b, vir_b, batch_size, spin='bb')
     else:
-        add_fxc_aa(filename, moval_a, fxc, weights, occ_a, vir_b, batch_size, spin='aa')
+        add_fxc_aa(filename, moval_a, fxc, weights, occ_a, vir_a, batch_size, spin='aa')
 
     return 0
 
@@ -877,6 +871,166 @@ def mat_u_ms_mix(filename):
     chkf.close()
 
     return 0
+
+def cub_u_ms_pure(filename, grids):
+    mol = lib.chkfile.load_mol(filename)
+    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    occ = chkf['scf/occ_a'][()]
+    vir = chkf['scf/vir_a'][()]
+    nocc, nvir = len(occ), len(vir)
+    aoval = dft.numint.eval_ao(mol, grids)
+    mocoef = chkf['scf/mocoef_a'][:, :]
+    npts = aoval.shape[0]
+    mat_cp = chkf['mat/cp_aa']
+    if 'cub' in chkf:
+        if 'u_ms_a' in chkf['cub']:
+            del chkf['cub/u_ms_a']
+    else:
+        chkf.create_group('cub')
+
+    cub_u_ms_a = chkf.create_dataset('cub/u_ms_a', shape=(npts, nocc, nvir), dtype=np.float64)
+
+    prec = cg_prec_pure(chkf)
+
+    def apply_prec(v):
+        return prec * v
+    
+    prec_op = LinearOperator((nocc * nvir, nocc * nvir), matvec=apply_prec, dtype=np.float64)
+
+    # define conjugate gradient method
+    def matvec_ms_pure(x_1d):
+        x_2d = x_1d.reshape(nocc, nvir)
+        y_2d = np.zeros((nocc, nvir))
+        for i in range(nocc):
+            for a in range(nvir):
+                mat_cp_block = mat_cp[i, a, :, :][:]
+                y_2d[i, a] = np.einsum('jb,jb->', mat_cp_block, x_2d)
+        return y_2d.ravel()
+
+    op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_ms_pure, dtype=np.float64)
+
+    moval = np.dot(aoval, mocoef)
+    aom = np.einsum('pi,pj->pij', moval[:, occ], moval[:, vir])
+
+    if rank == 0:
+        print(f"Starting to solve close shell MU=S type CP-SCF equation:")
+    comm.Barrier()
+
+    for i in range(npts):
+        if i % size != rank:
+            continue
+        # every 1000 points print progress
+        if (i+1) % 1000 == 0 or i == npts -1:
+            print(f"  Rank {rank}: Grid point {i+1} / {npts}")
+        
+        rhs = aom[i].astype(np.float64).ravel()
+
+        sol, info = cg(op, rhs, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=1000)
+        
+        if info > 0:
+            print(f"    [!] Rank {rank}: Atom {i+1} CG not converged after {info} iter")
+        if info < 0:
+            print(f"    [!] Rank {rank}: Atom {i+1} CG failed (info={info})")
+            
+        cub_u_ms_a[i] = sol.reshape(nocc, nvir)
+    comm.Barrier()
+    chkf.close()
+    return 0
+
+def cub_u_ms_mix(filename, grids):
+    mol = lib.chkfile.load_mol(filename)
+    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    mat_cp_aa = chkf['mat/cp_aa']
+    mat_cp_ab = chkf['mat/cp_ab']
+    mat_cp_bb = chkf['mat/cp_bb']
+    occ_a = chkf['scf/occ_a'][()]
+    vir_a = chkf['scf/vir_a'][()]
+    occ_b = chkf['scf/occ_b'][()]
+    vir_b = chkf['scf/vir_b'][()]
+    nocc_a, nvir_a = len(occ_a), len(vir_a)
+    nocc_b, nvir_b = len(occ_b), len(vir_b)
+    aoval = dft.numint.eval_ao(mol, grids)
+    mocoef_a = chkf['scf/mocoef_a'][:, :]
+    mocoef_b = chkf['scf/mocoef_b'][:, :]
+    npts = aoval.shape[0]
+    if 'cub' in chkf:
+        if 'u_ms_a' in chkf['cub']:
+            del chkf['cub/u_ms_a']
+        if 'u_ms_b' in chkf['cub']:
+            del chkf['cub/u_ms_b']
+    else:
+        chkf.create_group('cub')
+    cub_u_ms_a = chkf.create_dataset('cub/u_ms_a', shape=(npts, nocc_a, nvir_a), dtype=np.float64)
+    cub_u_ms_b = chkf.create_dataset('cub/u_ms_b', shape=(npts, nocc_b, nvir_b), dtype=np.float64)
+
+    prec = cg_prec_mix(chkf)
+
+    def apply_prec(v):
+        return prec * v
+    
+    prec_op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=apply_prec, dtype=np.float64)
+
+    # define conjugate gradient method
+    def matvec_ms_mix(x_1d):
+        x_2d_a = x_1d[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
+        x_2d_b = x_1d[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
+        y_2d_a = np.zeros_like(x_2d_a)
+        y_2d_b = np.zeros_like(x_2d_b)
+        # mat_cp_aa * aom_a + mat_cp_ba * aom_b
+        for i in range(nocc_a):
+            for a in range(nvir_a):
+                mat_cp_block = mat_cp_aa[:, :, i, a][:]
+                y_2d_a[i, a] = np.einsum('jb,jb->', mat_cp_block, x_2d_a)
+                mat_cp_block = mat_cp_ab[i, a, :, :][:]
+                y_2d_a[i, a] += np.einsum('jb,jb->', mat_cp_block, x_2d_b)
+
+        # mat_cp_bb * aom_b + mat_cp_ab * aom_a
+        for i in range(nocc_b):
+            for a in range(nvir_b):
+                mat_cp_block = mat_cp_bb[:, :, i, a][:]
+                y_2d_b[i, a] = np.einsum('jb,jb->', mat_cp_block, x_2d_b)
+                mat_cp_block = mat_cp_ab[:, :, i, a][:]
+                y_2d_b[i, a] += np.einsum('jb,jb->', mat_cp_block, x_2d_a)
+
+        return np.concatenate((y_2d_a.ravel(), y_2d_b.ravel()))
+
+    op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_ms_mix, dtype=np.float64)
+
+    moval = np.dot(aoval, mocoef_a)
+    aom_a = np.einsum('pi,pj->pij', moval[:, occ_a], moval[:, vir_a])
+    moval = np.dot(aoval, mocoef_b)
+    aom_b = np.einsum('pi,pj->pij', moval[:, occ_b], moval[:, vir_b])
+
+    if rank == 0:
+        print(f"Starting to solve open shell MU=S type CP-SCF equation:")
+    comm.Barrier()
+
+    for i in range(npts):
+        if i % size != rank:
+            continue
+        # every 1000 points print progress
+        if (i+1) % 1000 == 0 or i == npts -1:
+            print(f"  Rank {rank}: Grid point {i+1} / {npts}")
+        rhs_a = aom_a[i].astype(np.float64)
+        rhs_b = aom_b[i].astype(np.float64)
+        rhs = np.concatenate((rhs_a.ravel(), rhs_b.ravel()))
+
+        sol, info = cg(op, rhs, M=prec_op, rtol=1e-7, atol=1e-10, maxiter=1000)
+
+        if info > 0:
+            print(f"    [!] Rank {rank}: Atom {i+1} CG not converged after {info} iter")
+        if info < 0:
+            print(f"    [!] Rank {rank}: Atom {i+1} CG failed (info={info})")
+        
+        cub_u_ms_a[i] = sol[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
+        cub_u_ms_b[i] = sol[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
+    comm.Barrier()
+    chkf.close()
+
+    return 0
+
+
+
 
 def fukuimat(filename, degmo, occ, vir, spin):
     r'''

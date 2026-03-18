@@ -1,5 +1,7 @@
 import numpy as np
-from pyscf import dft
+from pyscf import dft, lib
+import h5py
+from scipy.sparse.linalg import LinearOperator, cg
 import pylibxc
 
 def check_wfn_type(mf):
@@ -111,3 +113,5 @@ def eval_fxc_old(mf, exchange, correlation, dfa_type, spin='unpolarized'):
     fxc = fxc  # (spin, v2rho2)
 
     return fxc
+
+
