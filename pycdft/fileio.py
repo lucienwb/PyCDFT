@@ -39,6 +39,9 @@ def wfn_info(filename, mf, dfa, part):
     aoval = dft.numint.eval_ao(mf.mol, coords)
     wgt = aim.get_aimweights(mf, part)
     natom = mf.mol.natm
+    qa = aim.get_aimcharges(mf, coords, weights, wgt)
+    for i in range(natom):
+        print("Atom {} charge is {}".format(i, qa[i]))
     nmo = len(moene_a)
 
     chkf = h5py.File(filename, "a")
@@ -59,6 +62,7 @@ def wfn_info(filename, mf, dfa, part):
     chkf.create_dataset("scf/coords", data=coords, dtype=np.float64)
     chkf.create_dataset("scf/weights", data=weights, dtype=np.float64)
     chkf.create_dataset("scf/wgt", data=wgt, dtype=np.float64)
+    chkf.create_dataset("scf/charges", data=qa, dtype=np.float64)
     chkf.create_dataset("scf/mocoef_a", data=mocoef_a, dtype=np.float64)
     chkf.create_dataset("scf/moene_a", data=moene_a, dtype=np.float64)
     chkf.create_dataset("scf/moocc_a", data=moocc_a, dtype=np.float64)

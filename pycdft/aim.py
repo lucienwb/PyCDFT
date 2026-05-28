@@ -161,3 +161,15 @@ def get_aimweights(mf, part):
         weights = data['weights']
     
     return wgt
+
+def get_aimcharges(mf, coords, weights, at_wgts):
+    natom = mf.mol.natm
+    dm = mf.make_rdm1()
+    if dm.shape[0] == 2:
+        dm = dm[0,:,:] + dm[1,:,:]
+    aoval = dft.numint.eval_ao(mf.mol, coords, deriv=0)
+    rho = dft.numint.eval_rho(mf.mol, aoval, dm)
+    qa = np.zeros(natom)
+    for i in range(natom):
+        qa[i] = np.sum(rho * at_wgts[:,i] * weights)
+    return qa
