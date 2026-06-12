@@ -152,6 +152,52 @@ def read_mo_energy(fchname):
         mo_energy = (mo_energy_a, mo_energy_b)
     return mo_energy
 
+def h5size_mat(h5name):
+
+    with h5py.File(h5name, "r") as f:
+        sizes = {}
+
+        for name, ds in f["mat"].items():
+            if isinstance(ds, h5py.Dataset):
+                sizes[name] = ds.id.get_storage_size()
+
+        total = sum(sizes.values())
+
+        print(f"Total storage: {total:,} bytes\n")
+
+        for name, size in sorted(sizes.items(), key=lambda x: x[1], reverse=True):
+            pct = 100 * size / total if total > 0 else 0
+            print(f"{name:30s} {size:12,d} bytes  ({pct:6.2f}%)")
+
+
+def file_reduction(h5name, cp=False):
+    '''
+    Reduces the size of the h5 file by deleting unnecessary matrices.
+    '''
+    chkf = h5py.File(h5name, "r+")
+
+    if 'mat/eri' in chkf:
+        del chkf['mat/eri']
+
+    if 'mat/pqrs_aa' in chkf:
+        del chkf['mat/pqrs_aa']
+    if 'mat/pqrs_ab' in chkf:
+        del chkf['mat/pqrs_ab']
+    if 'mat/pqrs_bb' in chkf:
+        del chkf['mat/pqrs_bb']
+
+    if cp is True:
+        if 'mat/cp_aa' in chkf:
+            del chkf['mat/cp_aa']
+        if 'mat/cp_ab' in chkf:
+            del chkf['mat/cp_ab']
+        if 'mat/cp_bb' in chkf:
+            del chkf['mat/cp_bb']
+
+    chkf.close()
+    return 0
+
+
 #############################
 #### Cube file functions ####
 #############################
