@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------------
+# Local-only directories -- deliberately NOT published
+# ---------------------------------------------------------------------------
+# doc/     manuscript drafts, figures, internal SOLVER_PLAN / SPEEDUP_PLAN
+# archive/ dated development snapshots
+# NOTE: git does NOT strip trailing "#" comments, so patterns get their own line.
+doc/
+archive/
+
+# ---------------------------------------------------------------------------
+# Data and generated output
+# ---------------------------------------------------------------------------
+# Checkpoints are 15-450 MB each; users regenerate them with examples/genh5.py.
+# Git cannot forget a large blob without rewriting history, so keep them out.
+*.h5
+*.chk
+*.cub
+*.cube
+*.dat
+*.fch
+*.fchk
+*.npz
+
+# EXCEPTION: examples/ holds the published reference data and input
+# wavefunctions -- small, and meant to ship.  Git applies the LAST matching
+# rule, so these re-include the .dat / .fch under examples/ that the blanket
+# patterns above would otherwise ignore.  (.h5 stays ignored everywhere,
+# including here: the checkpoints are large and regenerable from the .fch.)
+!examples/**/*.dat
+!examples/**/*.fch
+
+# benchmark / job output
+*.log
+pycdft_*.out
+slurm-*.out
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# ---------------------------------------------------------------------------
+# Editor and OS
+# ---------------------------------------------------------------------------
+.DS_Store
+.vscode/
+.idea/
+*.swp

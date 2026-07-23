@@ -1,10 +1,29 @@
+# Copyright 2026 The PyCDFT Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import numpy as np
 from pyscf import scf,gto,dft
 from scipy.interpolate import CubicSpline
-from grid.basegrid import Grid
-from denspart.mbis import MBISProModel
-from denspart.vh import optimize_reduce_pro_model
-from denspart.properties import safe_ratio
+
+# NOTE: denspart (GPL-3.0) and qc-grid (LGPL-3.0) are imported LAZILY, inside
+# MinBasIterStock(), and NOT at module level.  PyCDFT is Apache-2.0; importing
+# a GPL-3.0 module at import time would pull it into every PyCDFT process and
+# make the combined work GPL-3.0, which would prevent PyCDFT from being reused
+# in permissively licensed codes.  Keeping the import inside the one function
+# that needs it makes MBIS a genuinely optional plug-in that the user chooses
+# to install, and leaves Hirshfeld (implemented here, no external dependency)
+# as the default partitioning scheme.  Do not hoist these imports.
 
 
 atomspin = {
@@ -123,8 +142,28 @@ def Hirshfeld(mf, atomspin=atomspin):
 
 def MinBasIterStock(mf, dm=None):
     '''
-    Atoms in Molecules using MBIS method
+    Atoms in Molecules using MBIS method.
+
+    Requires the optional packages denspart (GPL-3.0) and qc-grid (LGPL-3.0),
+    which are imported here rather than at module level so that PyCDFT itself
+    stays Apache-2.0 and usable without them; see the note at the top of this
+    file.  Use part='Hirshfeld' if they are not installed.
     '''
+    try:
+        from grid.basegrid import Grid
+        from denspart.mbis import MBISProModel
+        from denspart.vh import optimize_reduce_pro_model
+        from denspart.properties import safe_ratio
+    except ImportError as err:
+        raise ImportError(
+            "MBIS partitioning needs the optional packages 'denspart' and "
+            "'qc-grid':\n"
+            "    pip install qc-grid denspart\n"
+            "They are licensed GPL-3.0 and LGPL-3.0 respectively and are NOT "
+            "required by the rest of PyCDFT (Apache-2.0); part='Hirshfeld' "
+            "needs no external package."
+        ) from err
+
     coords = mf.grids.coords
     weights = mf.grids.weights
     atomnums = mf.mol.atom_charges()

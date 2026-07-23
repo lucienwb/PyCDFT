@@ -1,3 +1,17 @@
+# Copyright 2026 The PyCDFT Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 import h5py
 import numpy as np
 from pyscf import dft, lib
@@ -204,27 +218,36 @@ def file_reduction(h5name, cp=False):
 
 def create_voxel_from_molecule(list_pos,grid_points,delta=5):
     """
-    create_voxel_from_molecule(mol,grid_points,delta=5)
+    create_voxel_from_molecule(list_pos, grid_points, delta=5)
 
-    Creates a voxel from the position of atoms in a molecule
+    Build the cube box enclosing a set of atomic centres.
+
+    ALL LENGTHS ARE IN BOHR.  PySCF's mol.atom_coords() returns Bohr and the
+    cube format expects Bohr when the atom count on line 3 is positive (which
+    is what write_cube emits), so no conversion happens anywhere in this
+    module.  delta = 5 is therefore ~2.6 Angstrom of padding.
 
     Parameters
     ----------
-        mol : molecule_object
-        grid_points : list of 3
-            the number of points for each coordinates
+        list_pos : (natom, 3) array
+            atomic centres, in Bohr
+        grid_points : sequence of 3 int
+            number of points along x, y, z
         delta : float, optional
-            the length added on all directiosn to the box containing all atomic centers
+            padding added on every side of the bounding box of the centres
 
     Returns
     -------
         voxel_origin : list of 3
             the origin of the voxel
         voxel_matrix : 2d list
-            the matrix of the voxel
+            the step vectors of the voxel (diagonal: axis-aligned grid)
     """
 
     nx,ny,nz = grid_points
+    if min(nx, ny, nz) < 1:
+        raise ValueError(f"grid_points must all be >= 1, got {tuple(grid_points)}")
+    list_pos = np.asarray(list_pos, dtype=float)
     xmin,ymin,zmin = np.min(list_pos,axis=(0))
     xmax,ymax,zmax = np.max(list_pos,axis=(0))
 
@@ -235,6 +258,16 @@ def create_voxel_from_molecule(list_pos,grid_points,delta=5):
     z_step = (zmax - zmin + 2*delta)/nz
 
     voxel_matrix = [[x_step,0,0],[0,y_step,0],[0,0,z_step]]
+
+    # A zero step collapses the box in one direction and produces a cube file
+    # every viewer will mis-render.  It happens for a planar or linear molecule
+    # combined with delta=0, which is easy to do by accident.
+    if min(x_step, y_step, z_step) <= 0.0:
+        raise ValueError(
+            f"degenerate voxel: steps = ({x_step:g}, {y_step:g}, {z_step:g}). "
+            f"The molecule has zero extent along at least one axis and "
+            f"delta={delta}; use delta > 0."
+        )
 
     return voxel_origin,voxel_matrix
 
@@ -253,7 +286,14 @@ def create_coordinates_from_voxel(grid_points,voxel_origin,voxel_matrix):
 
     Return
     ------
-        r : ndarray corresponding to the coordinates
+        r : (3, nx, ny, nz) ndarray, r[:, i, j, k] = origin + (i,j,k) * step
+
+    NOTE ON ORDERING -- do not change.  Ravelling this array in C order makes
+    z the fastest index, then y, then x, which is exactly the order the cube
+    format stores values in.  gen_cube() ravels it and cube_file() reshapes
+    the values back with the same convention, so the two must stay in step.
+    endpoint=False is also deliberate: point i sits at origin + i*step for
+    i = 0 .. n-1, which is the cube convention.
     """
 
     nx,ny,nz = grid_points
@@ -276,111 +316,152 @@ def create_coordinates_from_voxel(grid_points,voxel_origin,voxel_matrix):
     return r
 
 def extract_atom(mol):
+    """(nuclear charges, coordinates in Bohr) for the atoms of a PySCF Mole."""
     Names = mol.atom_charges()
     Pos = mol.atom_coords()
     return Names, Pos
 
 
+# Cube-format field widths (Gaussian convention).  Fixed-width formatting
+# replaces the previous hand-computed padding, which derived the number of
+# spaces from len(str(abs(int(value)))).  That produced a NEGATIVE repeat
+# count once |value| >= 10000 -- Python silently yields an empty string, so
+# two numbers ran together with no separator and the file became unreadable
+# with no error raised.  It also made the column width depend on the sign and
+# magnitude of each value.  These formats are unconditional and self-padding.
+_CUBE_INT = "{:5d}"
+_CUBE_FLT = "{:12.6f}"
+_CUBE_SCI = "{:13.5E}"
+
+def _sep(text):
+    """
+    Guarantee at least one space in front of a formatted number.
+
+    A fixed width alone is not enough: {:12.6f} needs 13 characters for
+    -10000.500000, so the field silently overflows and the value welds itself
+    onto the previous column, leaving a line that reads as three fields where
+    four are expected.  Cube readers are free-format (whitespace separated),
+    so one extra space is harmless while a missing one is fatal.  For every
+    ordinary molecular coordinate the format already supplies the space and
+    this returns the string untouched.
+    """
+    return text if text.startswith(" ") else " " + text
+
 def _write_vector_for_cube(file,vector):
-    """Writes a vector in a file"""
-    for elem in vector:
-        long = len(str(abs(int(elem))))
-        file.write(" "*(4-long))
-        file.write("{:9.6f}".format(elem))
+    """Write a 3-vector as fixed-width floats (no newline)."""
+    file.write("".join(_sep(_CUBE_FLT.format(float(elem))) for elem in vector))
 
 def _write_data_for_cube(file,vector):
-    """Writes a vector in a file"""
-    for elem in vector:
-        m = int(np.sign(elem)/2-1/2)
-        file.write(" "*(3+m))
-        file.write("{:9.5e}".format(elem))
-
-def _get_file_location(file):
-    """gets the location of the file of the output of the molecule"""
-    file_splitted = file.split("//")[:-1]
-    file_location = ""
-
-    for f in file_splitted:
-        file_location += f
-        file_location +="//"
-
-    return file_location
+    """Write volumetric values as fixed-width scientific numbers (no newline)."""
+    file.write("".join(_sep(_CUBE_SCI.format(float(elem))) for elem in vector))
 
 
 
 def write_cube(file_name,cube,Names,list_pos,voxel_matrix,voxel_origin,grid_points,description="cube"):
     """
-    write_cube(cube,file_name,description="cube")
+    write_cube(file_name, cube, Names, list_pos, voxel_matrix, voxel_origin,
+               grid_points, description="cube")
 
-    Writes a cube file of a 3D vector inside a folder called rgmol which will be located inside the folder containing the molecule.
+    Write a Gaussian cube file.  Readable by VMD, GaussView, Avogadro, ...
 
     Parameters
     ----------
-        cube : ndarray
-            The 3D vector to be stored in the cube file
         file_name : str
-            The name of the file
+            path of the cube file to write
+        cube : (nx, ny, nz) ndarray
+            the volumetric data
+        Names : (natom,) int array
+            nuclear charges
+        list_pos : (natom, 3) array
+            atomic centres, in Bohr
+        voxel_matrix : 2d list
+            step vectors, from create_voxel_from_molecule
+        voxel_origin : list of 3
+            box origin, in Bohr
+        grid_points : sequence of 3 int
+            points along x, y, z
         description : str
-            Description of the file inside the cube file
+            second comment line of the cube file
 
     Returns
     -------
         None
             The cube file is written
+
+    Lengths are written in BOHR, signalled by the POSITIVE atom count on the
+    third line.  Values are written six per line with z varying fastest, as
+    the format requires.
     """
 
+    cube = np.asarray(cube)
+    if cube.shape != tuple(grid_points):
+        raise ValueError(
+            f"cube has shape {cube.shape} but grid_points is "
+            f"{tuple(grid_points)}; they must agree."
+        )
+    if len(Names) != len(list_pos):
+        raise ValueError(
+            f"{len(Names)} nuclear charges but {len(list_pos)} positions."
+        )
 
     with open(file_name,"w") as file:
-        file.write("Cube data generated by rgmol\n")
+        file.write("Cube file generated by PyCDFT\n")
         file.write(description+"\n")
 
-        #Number atoms and voxel origin
-        num_atoms = str(len(Names))
-
-        file.write(" "*(5-len(num_atoms)) +num_atoms)
+        # Line 3: atom count (positive => coordinates in Bohr) and box origin
+        file.write(_CUBE_INT.format(len(Names)))
         _write_vector_for_cube(file,voxel_origin)
-
         file.write("\n")
 
-        #Number of points and voxel matrix
+        # Lines 4-6: number of points and step vector along each axis
+        for axis in range(3):
+            file.write(_CUBE_INT.format(int(grid_points[axis])))
+            _write_vector_for_cube(file,voxel_matrix[axis])
+            file.write("\n")
 
-        grid_points_0 = str(grid_points[0])
-        file.write(" "*(5-len(grid_points_0)) + grid_points_0)
-        _write_vector_for_cube(file,voxel_matrix[0])
-        file.write("\n")
-        grid_points_1 = str(grid_points[1])
-        file.write(" "*(5-len(grid_points_1)) + grid_points_1)
-        _write_vector_for_cube(file,voxel_matrix[1])
-        file.write("\n")
-        grid_points_2 = str(grid_points[2])
-        file.write(" "*(5-len(grid_points_2)) + grid_points_2)
-        _write_vector_for_cube(file,voxel_matrix[2])
-        file.write("\n")
-
-        #Write atom positions
+        # Atom block: nuclear charge, formal charge column, then position.
         for atom_name,atom_pos in zip(Names,list_pos):
-            file.write(" "*(5-len(str(atom_name)))+str(atom_name))
-            file.write(" "*(4-len(str(atom_name)))+"{:9.6f}".format(0))
+            file.write(_CUBE_INT.format(int(atom_name)))
+            file.write(_CUBE_FLT.format(float(atom_name)))
             _write_vector_for_cube(file,atom_pos)
             file.write("\n")
 
-        #Write cube
+        # Volumetric data: six values per line, one block per (x, y) column
         for vec_x in cube:
             for vec_y in vec_x:
-                line_length = grid_points[2]
-                count = 0
-                while count < line_length:
+                for count in range(0, len(vec_y), 6):
                     _write_data_for_cube(file,vec_y[count:count+6])
                     file.write('\n')
-                    count+=6
 
 def gen_cube(mol, grid_point=(50,50,50), delta=5):
+    """
+    Cartesian grid points enclosing `mol`, as an (npoints, 3) array in Bohr.
+
+    Evaluate any real-space quantity on these points, in this order, and the
+    resulting flat array can be handed straight to cube_file().  The ordering
+    (z fastest) is the cube-file convention -- see create_coordinates_from_voxel.
+    """
     names, list_pos = extract_atom(mol)
     voxel_origin, voxel_matrix = create_voxel_from_molecule(list_pos, grid_point, delta=delta)
     xyz = create_coordinates_from_voxel(grid_point, voxel_origin, voxel_matrix)
     return np.array([xyz[0].ravel(), xyz[1].ravel(), xyz[2].ravel()]).T
 
 def cube_file(mol, filename, funcval, grid_point=(50,50,50), delta=5):
+    """
+    Write `funcval` -- values on the grid from gen_cube() -- as a cube file.
+
+    `grid_point` and `delta` MUST match the gen_cube() call that produced the
+    points the values were evaluated on, otherwise the box in the file will
+    not correspond to the data.
+    """
+    funcval = np.asarray(funcval)
+    npts = int(np.prod(grid_point))
+    if funcval.size != npts:
+        raise ValueError(
+            f"funcval has {funcval.size} values but grid_point "
+            f"{tuple(grid_point)} needs {npts}. Use the same grid_point and "
+            f"delta here as in the gen_cube() call that made the points."
+        )
     names, list_pos = extract_atom(mol)
     voxel_origin, voxel_matrix = create_voxel_from_molecule(list_pos, grid_point, delta=delta)
     write_cube(filename, funcval.reshape(grid_point), names, list_pos, voxel_matrix, voxel_origin, grid_point, description="function value")
@@ -544,6 +625,12 @@ def lrf_fp_cube_file(filename, position, grid_point=(50,50,50), delta=5):
     # cubegrid = gen_cube(mol, grid_point=grid_point, delta=delta)
 
     chkf = h5py.File(filename, 'r')
+    if 'cub' not in chkf or 'u_ms_a' not in chkf['cub']:
+        chkf.close()
+        raise RuntimeError(
+            "No grid U matrices found in the checkpoint (cub/ group is "
+            "missing). Run acdft.cub_u_ms_pure (closed shell) or "
+            "acdft.cub_u_ms_mix (open shell) on the target grid first.")
     if chkf['scf/wfntyp'][()] == b'R':
         occ_a = chkf['scf/occ_a'][()]
         vir_a = chkf['scf/vir_a'][()]
@@ -593,6 +680,12 @@ def lrf_rr(filename, grids):
     mol = lib.chkfile.load_mol(filename)
 
     chkf = h5py.File(filename, 'r')
+    if 'cub' not in chkf or 'u_ms_a' not in chkf['cub']:
+        chkf.close()
+        raise RuntimeError(
+            "No grid U matrices found in the checkpoint (cub/ group is "
+            "missing). Run acdft.cub_u_ms_pure (closed shell) or "
+            "acdft.cub_u_ms_mix (open shell) on the target grid first.")
     if chkf['scf/wfntyp'][()] == b'R':
         occ_a = chkf['scf/occ_a'][()]
         vir_a = chkf['scf/vir_a'][()]

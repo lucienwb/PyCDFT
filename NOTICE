@@ -1,0 +1,34 @@
+PyCDFT
+Copyright 2026 The PyCDFT Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+--------------------------------------------------------------------------
+THIRD-PARTY DEPENDENCIES
+
+PyCDFT does not bundle third-party code.  The packages below are imported at
+run time and remain under their own licenses:
+
+  Required
+    NumPy                BSD-3-Clause
+    SciPy                BSD-3-Clause
+    h5py                 BSD-3-Clause
+    mpi4py               BSD-3-Clause
+    PySCF                Apache-2.0
+    Libxc / pylibxc      MPL-2.0
+
+  Optional -- COPYLEFT, imported lazily and only when the feature is used
+    denspart             GPL-3.0     MBIS partitioning, part='MBIS'
+    qc-grid              LGPL-3.0    used together with denspart
+    MOKIT                GPL-3.0     fchk import; used only by user scripts,
+                                     never imported by PyCDFT itself
+
+The two copyleft packages are imported INSIDE aim.MinBasIterStock(), not at
+module level, so that installing or importing PyCDFT does not require them and
+does not combine Apache-2.0 code with GPL-3.0 code.  The default partitioning
+scheme (Hirshfeld) is implemented in PyCDFT and needs no external package.
+
+Users who install denspart and select part='MBIS' are combining the two
+themselves at run time; the resulting combination is subject to the GPL-3.0
+terms of denspart.  Distributors who wish to ship such a combination should
+review those terms.
