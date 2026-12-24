@@ -15,11 +15,15 @@
 import time
 import h5py
 import numpy as np
-from mpi4py import MPI
+import helper
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-size = comm.Get_size()
+MPI, comm, rank, size = helper.get_mpi()
+
+
+def _refresh_mpi():
+    global MPI, comm, rank, size
+    MPI, comm, rank, size = helper.get_mpi()
+    return rank
 
 # --- compression settings -------------------------------------------------
 # Level 1 is the default: on the sparse four-index data it is ~2x faster than
@@ -56,7 +60,7 @@ def reset_output(filename, repack=True):
     molecule, needed by lib.chkfile.load_mol) are kept, so genh5 need not be
     repeated.
     '''
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     import os
     with h5py.File(filename, 'a') as chkf:
@@ -82,7 +86,7 @@ def cleanup_intermediates(filename, repack=True):
     evaluation is finished. Nothing reads them after mat_orbs: cdft_kernel
     uses u_*/aom/fukui/eta/fmat and the cube functions use cp_* and cub/.
     '''
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     import os
     dead = ('mat/eri', 'mat/pqrs_aa', 'mat/pqrs_ab', 'mat/pqrs_bb')
@@ -102,22 +106,22 @@ def cleanup_intermediates(filename, repack=True):
     return 0
 
 def eri_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
-    nmo = chkf['scf/nmo'][()]
-    chkf.create_dataset("mat/eri", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo))
+    nao = chkf['scf/mocoef_a'].shape[0]
+    chkf.create_dataset("mat/eri", shape=(nao, nao, nao, nao), dtype=np.float64, chunks=(1, nao, nao, nao))
     chkf.close()
     return 0
 
 def eri_compress_gzip(filename):
-    if rank != 0 or _skip():
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')  
-    nmo = chkf['scf/nmo'][()]
+    nao = chkf['scf/mocoef_a'].shape[0]
     eri = chkf["mat/eri"]
-    eri_gzip = chkf.create_dataset("mat/eri_gzip", shape=(nmo, nmo, nmo, nmo), dtype=np.float64, chunks=(1, nmo, nmo, nmo), **_ckw())
-    for i in range(nmo):
+    eri_gzip = chkf.create_dataset("mat/eri_gzip", shape=(nao, nao, nao, nao), dtype=np.float64, chunks=(1, nao, nao, nao), **_ckw())
+    for i in range(nao):
         eri_gzip[i, :, :, :] = eri[i, :, :, :]
     del chkf["mat/eri"]
     chkf.move("mat/eri_gzip", "mat/eri")
@@ -125,7 +129,7 @@ def eri_compress_gzip(filename):
     return 0
 
 def pqrs_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
@@ -137,7 +141,7 @@ def pqrs_create_raw(filename):
     return 0
 
 def pqrs_compress_gzip(filename):
-    if rank != 0 or _skip():
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
@@ -161,7 +165,7 @@ def pqrs_compress_gzip(filename):
     return 0
 
 def mat_cp_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     nocc_a = len(chkf['scf/occ_a'][()])
@@ -176,7 +180,7 @@ def mat_cp_create_raw(filename):
     return 0
 
 def mat_cp_compress_gzip(filename):
-    if rank != 0 or _skip():
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')  
     nocc_a = len(chkf['scf/occ_a'][()])
@@ -203,7 +207,7 @@ def mat_cp_compress_gzip(filename):
     return 0
 
 def mat_orbs_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
@@ -230,7 +234,7 @@ def mat_orbs_create_raw(filename):
     return 0
 
 def mat_orbs_compress_gzip(filename):
-    if rank != 0 or _skip():
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
@@ -313,7 +317,7 @@ def mat_orbs_compress_gzip(filename):
     return 0
 
 def mat_aom_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
@@ -330,7 +334,7 @@ def mat_aom_create_raw(filename):
     return 0
 
 def mat_aom_compress_gzip(filename):
-    if rank != 0:   
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
@@ -364,7 +368,7 @@ def mat_aom_compress_gzip(filename):
     return 0
 
 def mat_u_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
@@ -384,7 +388,7 @@ def mat_u_create_raw(filename):
     return 0
 
 def mat_u_compress_gzip(filename):
-    if rank != 0 or _skip():
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')  
     natom = chkf['scf/natom'][()]
@@ -428,7 +432,7 @@ def mat_u_compress_gzip(filename):
     return 0
     
 def fmat_create_raw(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     nmo = chkf['scf/nmo'][()]
@@ -441,7 +445,7 @@ def fmat_create_raw(filename):
     return 0
 
 def fmat_compress_gzip(filename):
-    if rank != 0 or _skip():
+    if _refresh_mpi() != 0 or _skip():
         return 0
     chkf = h5py.File(filename, 'a')  
     nmo = chkf['scf/nmo'][()]
@@ -470,7 +474,7 @@ def fmat_compress_gzip(filename):
     return 0
 
 def cdft_create_compress(filename):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     chkf = h5py.File(filename, 'a')
     natom = chkf['scf/natom'][()]
@@ -488,7 +492,7 @@ def cdft_create_compress(filename):
     return 0
 
 def cdmft_create_raw_all(filename, need_eri_pqrs=True):
-    if rank != 0:
+    if _refresh_mpi() != 0:
         return 0
     if need_eri_pqrs:
         # with the PySCF ao2mo path there is no AO eri dataset at all and the

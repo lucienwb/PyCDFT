@@ -6,6 +6,7 @@
 # NOTE: git does NOT strip trailing "#" comments, so patterns get their own line.
 doc/
 archive/
+agent/
 
 # ---------------------------------------------------------------------------
 # Data and generated output

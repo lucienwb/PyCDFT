@@ -14,7 +14,6 @@
 
 import h5py
 import time
-from mpi4py import MPI
 import numpy as np
 from pyscf import scf, gto, dft, lib
 from pyscf import ao2mo as pyscf_ao2mo   # aliased: this module defines its own ao2mo()
@@ -22,11 +21,16 @@ from scipy.sparse.linalg import LinearOperator, cg, gmres, minres
 from scipy.linalg import cho_factor, cho_solve, lu_factor, lu_solve, LinAlgError
 # from scipy.linalg import pinv
 # from numba import njit, prange
+import helper
 import dataio
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-size = comm.Get_size()
+MPI, comm, rank, size = helper.get_mpi()
+
+
+def _refresh_mpi():
+    global MPI, comm, rank, size
+    MPI, comm, rank, size = helper.get_mpi()
+    return MPI, comm, rank, size
 
 def tprint(label, t0):
     '''Per-step wall time, printed by rank 0 (flushed for live progress).'''
@@ -82,13 +86,15 @@ def cp_direct_solver(chkf, memlimit, openshell, solver='auto'):
                f"rank, above the {memlimit} MB budget")
 
     M = np.empty((nov, nov), dtype=np.float64)
-    M[:nov_a, :nov_a] = chkf['mat/cp_aa'][...].reshape(nov_a, nov_a)
-    if openshell:
-        Mab = chkf['mat/cp_ab'][...].reshape(nov_a, nov_b)
-        M[:nov_a, nov_a:] = Mab
-        M[nov_a:, :nov_a] = Mab.T
-        M[nov_a:, nov_a:] = chkf['mat/cp_bb'][...].reshape(nov_b, nov_b)
-        del Mab
+    if rank == 0:
+        M[:nov_a, :nov_a] = chkf['mat/cp_aa'][...].reshape(nov_a, nov_a)
+        if openshell:
+            Mab = chkf['mat/cp_ab'][...].reshape(nov_a, nov_b)
+            M[:nov_a, nov_a:] = Mab
+            M[nov_a:, :nov_a] = Mab.T
+            M[nov_a:, nov_a:] = chkf['mat/cp_bb'][...].reshape(nov_b, nov_b)
+            del Mab
+    comm.Bcast(M, root=0)
 
     # Cholesky uses the lower triangle only, which is equivalent to symmetri-
     # zing M; the stored matrix is symmetric to ~1e-14 anyway (the triangles
@@ -222,12 +228,13 @@ def run_krylov(op, rhs, prec_op, indefinite=False):
     MR_RETRY = 3                 # tighten-and-rerun attempts before giving up
 
     nb = np.linalg.norm(rhs)
+    if nb == 0.0:
+        return np.zeros_like(rhs, dtype=np.float64), 0
 
-    def true_resid(x):
-        '''||b - Mx|| / ||b||: the residual scipy does NOT report.'''
-        if nb == 0.0:
-            return 0.0
-        return np.linalg.norm(rhs - op.matvec(x)) / nb
+    def resid_vec_and_norm(x):
+        '''Return (b - Mx, ||b - Mx|| / ||b||): the residual scipy does NOT report.'''
+        r = rhs - op.matvec(x)
+        return r, np.linalg.norm(r) / nb
 
     def _count():
         box = [0]
@@ -251,7 +258,7 @@ def run_krylov(op, rhs, prec_op, indefinite=False):
         # scipy reports the RECURSIVELY UPDATED residual, which can drift from
         # the truth on indefinite systems -- CG can return info=0 while the
         # real residual is large. Verify it explicitly.
-        res = true_resid(sol)
+        _, res = resid_vec_and_norm(sol)
         STATS.worst_resid = max(STATS.worst_resid, res)
         if info == 0 and res <= 10 * CG_RTOL:
             STATS.iters.append(box[0]); STATS.n_cg += 1
@@ -269,23 +276,31 @@ def run_krylov(op, rhs, prec_op, indefinite=False):
                   "MINRES (M is not positive definite, which is expected for "
                   "broken-symmetry / DeltaSCF references)", flush=True)
 
+    # Defect-correction (iterative refinement) MINRES loop: on retry, solve
+    # M dx = r where r = b - M sol and update sol += dx instead of restarting
+    # from x0 = 0.
     rtol_mr = MR_RTOL
     iters = 0
+    sol = np.zeros_like(rhs, dtype=np.float64)
+    r_vec = rhs
+    res = 1.0
+    info = 0
     for attempt in range(MR_RETRY + 1):
         box, cb = _count()
         try:
-            sol, info = minres(op, rhs, M=prec_op, rtol=rtol_mr,
-                               maxiter=CG_MAXITER, callback=cb)
+            dx, info = minres(op, r_vec, M=prec_op, rtol=rtol_mr,
+                              maxiter=CG_MAXITER, callback=cb)
         except TypeError:      # older scipy: tol, and no atol argument
-            sol, info = minres(op, rhs, M=prec_op, tol=rtol_mr,
-                               maxiter=CG_MAXITER, callback=cb)
+            dx, info = minres(op, r_vec, M=prec_op, tol=rtol_mr,
+                              maxiter=CG_MAXITER, callback=cb)
         iters += box[0]
-        res = true_resid(sol)
+        cand = sol + dx if attempt > 0 else dx
+        cand_r, cand_res = resid_vec_and_norm(cand)
+        if attempt == 0 or cand_res <= res:
+            sol, r_vec, res = cand, cand_r, cand_res
         if res <= MR_ACCEPT or box[0] >= CG_MAXITER or attempt == MR_RETRY:
             break
-        # Stopped early on its own scaled criterion, not on our residual:
-        # ask for two more digits and continue.
-        rtol_mr *= 0.01
+        rtol_mr = max(0.1 * rtol_mr, 1e-12)
         STATS.n_retighten += 1
 
     STATS.worst_resid = max(STATS.worst_resid, res)
@@ -299,40 +314,75 @@ def run_krylov(op, rhs, prec_op, indefinite=False):
         info = 0
     return sol, info
 
-def atomovlp(filename, natm, occ, vir, degmo, moval, weights, wgt, memlimit, spin='a'):
-
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    aom = chkf['mat/aom_' + spin]
-    ffaom = chkf['mat/ffaom_' + spin]
-
+def atomovlp(filename, mol, coords, aoval_opt, natm, occ, vir, degmo, mocoef, weights, wgt, memlimit, spin='a'):
     nocc = len(occ)
     nvir = len(vir)
     nmo = nocc + nvir
-    npts = moval.shape[0]
-    Co = np.ascontiguousarray(moval[:, occ])
-    Cv = np.ascontiguousarray(moval[:, vir])
+    npts = coords.shape[0]
+    gblk = max(64, min(8192, int(0.4 * memlimit * 1024**2 / 8 / max(nmo, mocoef.shape[0], 1)),
+                       max(64, npts // max(1, 4 * size))))
 
-    # Both quantities are GEMMs once the atomic weight is folded into the
-    # quadrature weight, W_k(p) = w_p * wgt(p,k):
-    #     aom[k]   = Co^T diag(W_k) Cv        (nocc x nvir)
-    #     ffaom[k] = (moval^2)^T W_k          (nmo)
-    gblk = max(1, int(0.4 * memlimit * 1024**2 / 8 / max(nmo, 1)))
-
-    for k in range(natm):
-        if k % size != rank:
-            continue
-        acc_a = np.zeros((nocc, nvir))
-        acc_f = np.zeros(nmo)
-        for p0 in range(0, npts, gblk):
+    if natm * max(1, nocc * nvir + nmo) * 8 / 1024**2 < 0.3 * memlimit:
+        acc_a = np.zeros((natm, nocc, nvir), dtype=np.float64)
+        acc_f = np.zeros((natm, nmo), dtype=np.float64)
+        for b_idx, p0 in enumerate(range(0, npts, gblk)):
+            if b_idx % size != rank:
+                continue
             p1 = min(p0 + gblk, npts)
-            Wk = weights[p0:p1] * wgt[p0:p1, k]
-            acc_a += (Co[p0:p1] * Wk[:, None]).T @ Cv[p0:p1]
-            acc_f += (moval[p0:p1]**2).T @ Wk
-        aom[k] = acc_a
-        ffaom[k] = acc_f
+            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+            mo_b = lib.dot(ao_b, mocoef)
+            W_all = weights[p0:p1, None] * wgt[p0:p1, :]
+            acc_f += lib.dot(W_all.T, mo_b * mo_b)
+            if nocc > 0 and nvir > 0:
+                Co_b = np.ascontiguousarray(mo_b[:, occ])
+                Cv_b = np.ascontiguousarray(mo_b[:, vir])
+                for k in range(natm):
+                    acc_a[k] += lib.dot((Co_b * W_all[:, k:k + 1]).T, Cv_b)
+        tot_a = np.empty_like(acc_a)
+        tot_f = np.empty_like(acc_f)
+        comm.Allreduce(acc_a, tot_a, op=MPI.SUM)
+        comm.Allreduce(acc_f, tot_f, op=MPI.SUM)
+        for i in range(nmo):
+            deg = int(degmo[i])
+            if deg >= 2:
+                end = min(i + deg, nmo)
+                tot_f[:, i:end] = np.mean(tot_f[:, i:end], axis=1, keepdims=True)
+        chkf = helper.open_h5(filename, 'a', comm=comm)
+        aom = chkf['mat/aom_' + spin]
+        ffaom = chkf['mat/ffaom_' + spin]
+        for k in range(natm):
+            if k % size != rank:
+                continue
+            aom[k] = tot_a[k]
+            ffaom[k] = tot_f[k]
+        chkf.flush()
+        comm.Barrier()
+        chkf.close()
+        return 0
+
+    chkf = helper.open_h5(filename, 'a', comm=comm)
+    aom = chkf['mat/aom_' + spin]
+    ffaom = chkf['mat/ffaom_' + spin]
+    my_atoms = [k for k in range(natm) if k % size == rank]
+    acc_a_my = np.zeros((len(my_atoms), nocc, nvir), dtype=np.float64)
+    acc_f_my = np.zeros((len(my_atoms), nmo), dtype=np.float64)
+    for p0 in range(0, npts, gblk):
+        p1 = min(p0 + gblk, npts)
+        ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+        mo_b = lib.dot(ao_b, mocoef)
+        if my_atoms:
+            W_my = weights[p0:p1, None] * wgt[p0:p1][:, my_atoms]
+            acc_f_my += lib.dot(W_my.T, mo_b * mo_b)
+            if nocc > 0 and nvir > 0:
+                Co_b = np.ascontiguousarray(mo_b[:, occ])
+                Cv_b = np.ascontiguousarray(mo_b[:, vir])
+                for idx_k in range(len(my_atoms)):
+                    acc_a_my[idx_k] += lib.dot((Co_b * W_my[:, idx_k:idx_k + 1]).T, Cv_b)
+    for idx_k, k in enumerate(my_atoms):
+        aom[k] = acc_a_my[idx_k]
+        ffaom[k] = acc_f_my[idx_k]
     chkf.flush()   # sync: averaging below reads rows written by other ranks
     comm.Barrier()
-    # average ffaom
     for i in range(nmo):
         if i % size != rank:
             continue
@@ -348,11 +398,13 @@ def atomovlp(filename, natm, occ, vir, degmo, moval, weights, wgt, memlimit, spi
     return 0
 
 def mat_aom(filename, memlimit):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    natom = chkf['scf/natom'][()]
+    mol = helper.load_mol_mpi(filename, comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
+    natom = int(chkf['scf/natom'][()])
+    coords = chkf['scf/coords'][:, :]
     weights = chkf['scf/weights'][:]
     wgt = chkf['scf/wgt'][:, :]
-    aoval = chkf['scf/aoval'][:, :]
+    aoval_opt = chkf['scf/aoval'][:, :] if 'aoval' in chkf['scf'] else None
     occ_a = chkf['scf/occ_a'][()]
     vir_a = chkf['scf/vir_a'][()]
     mocoef_a = chkf['scf/mocoef_a'][:, :]
@@ -369,14 +421,14 @@ def mat_aom(filename, memlimit):
         degmo_b = None
     chkf.close()
 
-    atomovlp(filename, natom, occ_a, vir_a, degmo_a, np.dot(aoval, mocoef_a), weights, wgt, memlimit, spin='a')
+    atomovlp(filename, mol, coords, aoval_opt, natom, occ_a, vir_a, degmo_a, mocoef_a, weights, wgt, memlimit, spin='a')
     if occ_b is not None and vir_b is not None:
-        atomovlp(filename, natom, occ_b, vir_b, degmo_b, np.dot(aoval, mocoef_b), weights, wgt, memlimit, spin='b')
+        atomovlp(filename, mol, coords, aoval_opt, natom, occ_b, vir_b, degmo_b, mocoef_b, weights, wgt, memlimit, spin='b')
     return 0
 
 def ao2mo_block(filename, mocoef_a, mocoef_b, batch_mo, batch_ao, stype):
 
-    chkf = h5py.File(filename, 'a', driver="mpio", comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
 
     assert mocoef_a.shape == mocoef_b.shape
     nao, nmo = mocoef_a.shape
@@ -475,10 +527,8 @@ def ao2mo_pyscf(filename):
     '''
     t0 = time.time()
     comm.Barrier()          # nobody may hold the file open when rank 0 writes
-    if rank == 0:
-        # NB: load_mol must NOT run on the other ranks -- it opens the
-        # checkpoint for reading, and HDF5 file locking then blocks the
-        # write-mode open below (BlockingIOError, errno 35)
+
+    def _run_rank0():
         mol = lib.chkfile.load_mol(filename)
         with h5py.File(filename, 'a') as chkf:
             mocoef_a = chkf['scf/mocoef_a'][:, :]
@@ -499,13 +549,15 @@ def ao2mo_pyscf(filename):
                 ts = time.time()
                 pyscf_ao2mo.kernel(mol, mocoef_b, grp, dataname='pqrs_bb', compact=False)
                 tprint('AO to MO transformation (bb)', ts)
-    comm.Barrier()
+        return 0
+
+    helper.run_on_rank0(comm, _run_rank0, bcast_result=False)
     tprint('AO to MO transformation (PySCF)', t0)
     return 0
 
 def ao2mo(filename, memlimit):
 
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     nmo = chkf['scf/nmo'][()]
     mocoef_a = chkf['scf/mocoef_a'][:, :]
     if chkf['scf/wfntyp'][()] == b'U':
@@ -538,62 +590,60 @@ def ao2mo(filename, memlimit):
 
     return 0
 
-def mat_cp_add_jk(filename):
-
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    alpha = chkf['scf/dfa_xx'][()]
-    occ_a = chkf['scf/occ_a'][()]
-    vir_a = chkf['scf/vir_a'][()]
-    nmo = chkf['scf/nmo'][()]
-    if chkf['scf/wfntyp'][()] == b'U':
-        occ_b = chkf['scf/occ_b'][()]
-        vir_b = chkf['scf/vir_b'][()]
-        coef = 2
-    else:
-        occ_b = None
-        vir_b = None
-        coef = 4
-
-    # Add J, K and truncate to iajb in ONE pass over occupied rows only:
-    # each rank reads pqrs (finalized in the previous, barrier-separated stage)
-    # and writes exclusively its own cp rows -> no cross-rank visibility issues,
-    # and no nmo^4 scratch dataset is needed.
-    # Add J, K for alpha spin
-    pqrs_aa = chkf['mat/pqrs_aa']
-    mat_cp_aa = chkf['mat/cp_aa']
-    for idx, i in enumerate(occ_a):
-        if idx % size != rank:
-            continue
-        slab = pqrs_row(pqrs_aa, i, nmo)[None]
-        combined = coef * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
-        mat_cp_aa[idx, :, :, :] = combined[:, vir_a[:, None, None], occ_a[None, :, None], vir_a[None, None, :]]
-
-    if occ_b is not None and vir_b is not None:
-        # Add J for mix spin
-        pqrs_ab = chkf['mat/pqrs_ab']
-        mat_cp_ab = chkf['mat/cp_ab']
-        for idx, i in enumerate(occ_a):
-            if idx % size != rank:
-                continue
-            combined = 2 * pqrs_row(pqrs_ab, i, nmo)[None]
-            mat_cp_ab[idx, :, :, :] = combined[:, vir_a[:, None, None], occ_b[None, :, None], vir_b[None, None, :]]
-        # Add J, K for beta spin
-        pqrs_bb = chkf['mat/pqrs_bb']
-        mat_cp_bb = chkf['mat/cp_bb']
-        for idx, i in enumerate(occ_b):
-            if idx % size != rank:
-                continue
-            slab = pqrs_row(pqrs_bb, i, nmo)[None]
-            combined = 2 * slab - alpha * slab.transpose(0,3,2,1) - alpha * slab.transpose(0,2,1,3)
-            mat_cp_bb[idx, :, :, :] = combined[:, vir_b[:, None, None], occ_b[None, :, None], vir_b[None, None, :]]
+def mat_cp_add_jk(filename, memlimit=800):
+    with h5py.File(filename, 'r') as chkf:
+        alpha = chkf['scf/dfa_xx'][()]
+        occ_a = chkf['scf/occ_a'][()]
+        vir_a = chkf['scf/vir_a'][()]
+        nmo = int(chkf['scf/nmo'][()])
+        openshell = chkf['scf/wfntyp'][()] == b'U'
+        occ_b = chkf['scf/occ_b'][()] if openshell else None
+        vir_b = chkf['scf/vir_b'][()] if openshell else None
+    coef = 2 if openshell else 4
     comm.Barrier()
 
-    chkf.close()
+    # PySCF's ao2mo stores pqrs with 2D chunks (nmo, nmo). Under driver='mpio'
+    # HDF5 disables its chunk cache, which turns reading one (nmo, nmo^2) row
+    # into nmo^2 separate NFS/POSIX reads. Reading pqrs in a separate read-only
+    # serial handle with a row-sized chunk cache and writing disjoint cp rows in
+    # a barrier-separated mpio phase avoids both the uncached reads and mixed
+    # open drivers on the same file.
+    rdcc = min(512 * 1024**2, max(64 * 1024**2, 2 * nmo * nmo * nmo * 8))
+
+    def _fill_block(pqrs_name, cp_name, occ_i, vir_i, occ_j, vir_j, use_k):
+        my_items = [(idx, int(i)) for idx, i in enumerate(occ_i) if idx % size == rank]
+        row_bytes = max(1, len(vir_i) * len(occ_j) * len(vir_j) * 8)
+        max_rows = max(1, int(0.4 * memlimit * 1024**2 // row_bytes))
+        nsteps = comm.allreduce((len(my_items) + max_rows - 1) // max_rows, op=MPI.MAX)
+        for step in range(max(1, nsteps)):
+            sub = my_items[step * max_rows:(step + 1) * max_rows]
+            buf = []
+            if sub:
+                with h5py.File(filename, 'r', rdcc_nbytes=rdcc, rdcc_nslots=100003, rdcc_w0=0.0) as fr:
+                    pqrs = fr[pqrs_name]
+                    for idx, i in sub:
+                        slab = pqrs_row(pqrs, i, nmo)[None]
+                        if use_k:
+                            combined = coef * slab - alpha * slab.transpose(0, 3, 2, 1) - alpha * slab.transpose(0, 2, 1, 3)
+                        else:
+                            combined = 2 * slab
+                        buf.append((idx, combined[:, vir_i[:, None, None], occ_j[None, :, None], vir_j[None, None, :]][0]))
+            comm.Barrier()
+            with helper.open_h5(filename, 'a', comm=comm) as fw:
+                mat_cp = fw[cp_name]
+                for idx, row_arr in buf:
+                    mat_cp[idx, :, :, :] = row_arr
+            comm.Barrier()
+
+    _fill_block('mat/pqrs_aa', 'mat/cp_aa', occ_a, vir_a, occ_a, vir_a, use_k=True)
+    if openshell and occ_b is not None and vir_b is not None:
+        _fill_block('mat/pqrs_ab', 'mat/cp_ab', occ_a, vir_a, occ_b, vir_b, use_k=False)
+        _fill_block('mat/pqrs_bb', 'mat/cp_bb', occ_b, vir_b, occ_b, vir_b, use_k=True)
     return 0
 
 def mat_cp_add_epsilon(filename):
     # Open file
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     occ_a = chkf['scf/occ_a'][()]
     vir_a = chkf['scf/vir_a'][()]
     moene_a = chkf['scf/moene_a'][:]
@@ -637,16 +687,12 @@ def mat_cp_add_epsilon(filename):
     chkf.close()
     return 0
 
-def add_fxc_aa(filename, moval, fxc, weights, occ, vir, batch, memlimit, spin='aa'):
+def add_fxc_aa(filename, mol, coords, aoval_opt, mocoef, fxc, weights, occ, vir, batch, memlimit, spin='aa'):
     if spin not in ('aa', 'bb'):
         raise ValueError("spin must be 'aa' or 'bb'")
 
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-
-    if 'cp_ab'in chkf['mat']:
-        coef = 2
-    else:
-        coef = 4
+    chkf = helper.open_h5(filename, 'a', comm=comm)
+    coef = 2.0 if 'cp_ab' in chkf['mat'] else 4.0
 
     # (ia|f_xc|jb) = sum_p w_p f_xc(p) [phi_i phi_a](p) [phi_j phi_b](p)
     # is a single GEMM once the orbital-pair matrix A[p, ia] is formed:
@@ -654,30 +700,31 @@ def add_fxc_aa(filename, moval, fxc, weights, occ, vir, batch, memlimit, spin='a
     nocc, nvir = len(occ), len(vir)
     nov = nocc * nvir
     mat_cp = chkf[f'mat/cp_{spin}']
-    Co = np.ascontiguousarray(moval[:, occ])
-    Cv = np.ascontiguousarray(moval[:, vir])
-    npts = Co.shape[0]
+    npts = coords.shape[0]
     fw = fxc * weights
 
-    # grid blocking: A (gblk x nov) is the dominant temporary. Cap the block so
-    # every rank gets SEVERAL blocks -- sizing purely by the memory budget can
-    # give about one block per rank, which load-balances poorly.
-    gblk = max(1, min(int(0.4 * memlimit * 1024**2 / 8 / nov),
-                      max(1, npts // (4 * size))))
-    i_blocks = [(p, min(p + batch, nocc)) for p in range(0, nocc, batch)]
+    gblk = max(64, min(2048, int(0.35 * memlimit * 1024**2 / max(8, 8 * max(nov, mocoef.shape[1]))),
+                       max(64, npts // max(1, 4 * size))))
+    i_blocks = []
+    for part in np.array_split(np.arange(nocc), min(size, nocc)):
+        if len(part) == 0:
+            continue
+        p0_i, p1_i = int(part[0]), int(part[-1]) + 1
+        for s0 in range(p0_i, p1_i, batch):
+            i_blocks.append((s0, min(s0 + batch, p1_i)))
 
-    # Distribute over GRID blocks and reduce, so the orbital-pair matrix A --
-    # the dominant cost -- is built once in total rather than once per rank.
-    # The reduction buffer is nov^2; fall back to the row distribution when
-    # that does not fit the memory budget.
     if nov * nov * 8 / 1024**2 < 0.3 * memlimit:
-        acc = np.zeros((nov, nov))
+        acc = np.zeros((nov, nov), dtype=np.float64)
         for k, p0 in enumerate(range(0, npts, gblk)):
             if k % size != rank:
                 continue
             p1 = min(p0 + gblk, npts)
-            A = (Co[p0:p1, :, None] * Cv[p0:p1, None, :]).reshape(p1 - p0, nov)
-            acc += (A * fw[p0:p1, None]).T @ A
+            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+            mo_b = lib.dot(ao_b, mocoef)
+            Co_b = np.ascontiguousarray(mo_b[:, occ])
+            Cv_b = np.ascontiguousarray(mo_b[:, vir])
+            A = (Co_b[:, :, None] * Cv_b[:, None, :]).reshape(p1 - p0, nov)
+            lib.dot((A * fw[p0:p1, None]).T, A, alpha=1.0, c=acc, beta=1.0)
         tot = np.empty_like(acc)
         comm.Allreduce(acc, tot, op=MPI.SUM)
         for idx, (i0, i1) in enumerate(i_blocks):
@@ -689,11 +736,15 @@ def add_fxc_aa(filename, moval, fxc, weights, occ, vir, batch, memlimit, spin='a
         for idx, (i0, i1) in enumerate(i_blocks):
             if idx % size != rank:
                 continue
-            acc = np.zeros(((i1 - i0) * nvir, nov))
+            acc = np.zeros(((i1 - i0) * nvir, nov), dtype=np.float64)
             for p0 in range(0, npts, gblk):
                 p1 = min(p0 + gblk, npts)
-                A = (Co[p0:p1, :, None] * Cv[p0:p1, None, :]).reshape(p1 - p0, nov)
-                acc += (A[:, i0 * nvir:i1 * nvir] * fw[p0:p1, None]).T @ A
+                ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+                mo_b = lib.dot(ao_b, mocoef)
+                Co_b = np.ascontiguousarray(mo_b[:, occ])
+                Cv_b = np.ascontiguousarray(mo_b[:, vir])
+                A = (Co_b[:, :, None] * Cv_b[:, None, :]).reshape(p1 - p0, nov)
+                lib.dot((A[:, i0 * nvir:i1 * nvir] * fw[p0:p1, None]).T, A, alpha=1.0, c=acc, beta=1.0)
             mat_cp[i0:i1, :, :, :] = (mat_cp[i0:i1, :, :, :]
                                       + coef * acc.reshape(i1 - i0, nvir, nocc, nvir))
 
@@ -701,37 +752,39 @@ def add_fxc_aa(filename, moval, fxc, weights, occ, vir, batch, memlimit, spin='a
     chkf.close()
     return 0
 
-def add_fxc_ab(filename, moval_a, moval_b, fxc, weights, occ_a, vir_a, occ_b, vir_b, batch, memlimit):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+def add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc, weights, occ_a, vir_a, occ_b, vir_b, batch, memlimit):
+    chkf = helper.open_h5(filename, 'a', comm=comm)
 
-    # same GEMM formulation as add_fxc_aa, with the alpha orbital-pair matrix
-    # on the left and the beta one on the right
     nocc_a, nvir_a = len(occ_a), len(vir_a)
     nocc_b, nvir_b = len(occ_b), len(vir_b)
+    nov_a = nocc_a * nvir_a
     nov_b = nocc_b * nvir_b
     mat_cp = chkf['mat/cp_ab']
-    Co_a = np.ascontiguousarray(moval_a[:, occ_a])
-    Cv_a = np.ascontiguousarray(moval_a[:, vir_a])
-    Co_b = np.ascontiguousarray(moval_b[:, occ_b])
-    Cv_b = np.ascontiguousarray(moval_b[:, vir_b])
-    npts = Co_a.shape[0]
+    npts = coords.shape[0]
     fw = fxc * weights
 
-    nov_a = nocc_a * nvir_a
-    gblk = max(1, min(int(0.4 * memlimit * 1024**2 / 8 / max(nov_a, nov_b)),
-                      max(1, npts // (4 * size))))    # several blocks per rank
-    i_blocks = [(p, min(p + batch, nocc_a)) for p in range(0, nocc_a, batch)]
+    gblk = max(64, min(2048, int(0.35 * memlimit * 1024**2 / max(8, 8 * max(nov_a, nov_b, mocoef_a.shape[1]))),
+                       max(64, npts // max(1, 4 * size))))
+    i_blocks = []
+    for part in np.array_split(np.arange(nocc_a), min(size, nocc_a)):
+        if len(part) == 0:
+            continue
+        p0_i, p1_i = int(part[0]), int(part[-1]) + 1
+        for s0 in range(p0_i, p1_i, batch):
+            i_blocks.append((s0, min(s0 + batch, p1_i)))
 
-    # grid-block distribution + reduce (see add_fxc_aa)
     if nov_a * nov_b * 8 / 1024**2 < 0.3 * memlimit:
-        acc = np.zeros((nov_a, nov_b))
+        acc = np.zeros((nov_a, nov_b), dtype=np.float64)
         for k, p0 in enumerate(range(0, npts, gblk)):
             if k % size != rank:
                 continue
             p1 = min(p0 + gblk, npts)
-            Aa = (Co_a[p0:p1, :, None] * Cv_a[p0:p1, None, :]).reshape(p1 - p0, nov_a)
-            Ab = (Co_b[p0:p1, :, None] * Cv_b[p0:p1, None, :]).reshape(p1 - p0, nov_b)
-            acc += (Aa * fw[p0:p1, None]).T @ Ab
+            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+            mo_a = lib.dot(ao_b, mocoef_a)
+            mo_b = lib.dot(ao_b, mocoef_b)
+            Aa = (mo_a[:, occ_a, None] * mo_a[:, None, vir_a]).reshape(p1 - p0, nov_a)
+            Ab = (mo_b[:, occ_b, None] * mo_b[:, None, vir_b]).reshape(p1 - p0, nov_b)
+            lib.dot((Aa * fw[p0:p1, None]).T, Ab, alpha=1.0, c=acc, beta=1.0)
         tot = np.empty_like(acc)
         comm.Allreduce(acc, tot, op=MPI.SUM)
         for idx, (i0, i1) in enumerate(i_blocks):
@@ -743,12 +796,15 @@ def add_fxc_ab(filename, moval_a, moval_b, fxc, weights, occ_a, vir_a, occ_b, vi
         for idx, (i0, i1) in enumerate(i_blocks):
             if idx % size != rank:
                 continue
-            acc = np.zeros(((i1 - i0) * nvir_a, nov_b))
+            acc = np.zeros(((i1 - i0) * nvir_a, nov_b), dtype=np.float64)
             for p0 in range(0, npts, gblk):
                 p1 = min(p0 + gblk, npts)
-                Ai = (Co_a[p0:p1, i0:i1, None] * Cv_a[p0:p1, None, :]).reshape(p1 - p0, (i1 - i0) * nvir_a)
-                Ab = (Co_b[p0:p1, :, None] * Cv_b[p0:p1, None, :]).reshape(p1 - p0, nov_b)
-                acc += (Ai * fw[p0:p1, None]).T @ Ab
+                ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+                mo_a = lib.dot(ao_b, mocoef_a)
+                mo_b = lib.dot(ao_b, mocoef_b)
+                Ai = (mo_a[:, occ_a[i0:i1], None] * mo_a[:, None, vir_a]).reshape(p1 - p0, (i1 - i0) * nvir_a)
+                Ab = (mo_b[:, occ_b, None] * mo_b[:, None, vir_b]).reshape(p1 - p0, nov_b)
+                lib.dot((Ai * fw[p0:p1, None]).T, Ab, alpha=1.0, c=acc, beta=1.0)
             mat_cp[i0:i1, :, :, :] = (mat_cp[i0:i1, :, :, :]
                                       + 2.0 * acc.reshape(i1 - i0, nvir_a, nocc_b, nvir_b))
 
@@ -757,13 +813,15 @@ def add_fxc_ab(filename, moval_a, moval_b, fxc, weights, occ_a, vir_a, occ_b, vi
     return 0
 
 def mat_cp_add_fxc(filename, memlimit):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    mol = helper.load_mol_mpi(filename, comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     occ_a = chkf['scf/occ_a'][()]
     vir_a = chkf['scf/vir_a'][()]
     nocc_a = len(occ_a)
     mocoef_a = chkf['scf/mocoef_a'][:, :]
     nmo = mocoef_a.shape[1]
-    aoval = chkf['scf/aoval'][:, :]
+    coords = chkf['scf/coords'][:, :]
+    aoval_opt = chkf['scf/aoval'][:, :] if 'aoval' in chkf['scf'] else None
     weights = chkf['scf/weights'][:]
     if chkf['scf/wfntyp'][()] == b'U':
         occ_b = chkf['scf/occ_b'][()]
@@ -779,120 +837,55 @@ def mat_cp_add_fxc(filename, memlimit):
         fxc = chkf['scf/dfa_fxc'][:]
     chkf.close()
 
-    batch_max = int(np.sqrt(0.8 * memlimit * 1024 * 1024 / 8 / nmo / nmo / 2))
+    if not np.any(fxc):
+        comm.Barrier()
+        return 0
+
+    batch_max = max(1, int(np.sqrt(0.8 * memlimit * 1024 * 1024 / 8 / max(1, nmo * nmo) / 2)))
 
     def _batch(nocc):
-        idl = nocc if nocc < size else nocc // size
-        return max(1, min(batch_max, idl))
+        return max(1, min(batch_max, nocc))
 
     iprint(f"fxc batch_size = {_batch(nocc_a)} / {nocc_a}")
 
-    moval_a = np.dot(aoval, mocoef_a)
-    moval_b = None
-    if mocoef_b is not None:
-        moval_b = np.dot(aoval, mocoef_b)
-
-    if moval_b is not None and nocc_b is not None:
-        add_fxc_aa(filename, moval_a, fxc[:,0], weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
-        add_fxc_ab(filename, moval_a, moval_b, fxc[:,1], weights, occ_a, vir_a, occ_b, vir_b, _batch(nocc_a), memlimit)
-        add_fxc_aa(filename, moval_b, fxc[:,2], weights, occ_b, vir_b, _batch(nocc_b), memlimit, spin='bb')
+    if mocoef_b is not None and nocc_b is not None:
+        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_a, fxc[:, 0], weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
+        add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc[:, 1], weights, occ_a, vir_a, occ_b, vir_b, _batch(nocc_a), memlimit)
+        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_b, fxc[:, 2], weights, occ_b, vir_b, _batch(nocc_b), memlimit, spin='bb')
     else:
-        add_fxc_aa(filename, moval_a, fxc, weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
+        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_a, fxc, weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
 
     return 0
 
-def mat_orbs_add_fxc_aa(filename, fxc, aoval, mocoef, occ, vir, weights, memlimit, spin='aa'):
+def mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc, mocoef, occ, vir, weights, memlimit, spin='aa'):
     if spin not in ('aa', 'bb'):
         raise ValueError("spin must be 'aa' or 'bb'")
 
-    # grid-blocked GEMMs with the f-rows distributed over ranks; memory bounded
-    # by memlimit
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
+    coef = 2.0 if 'fukui_ab' in chkf['mat'] else 4.0
 
-    if 'fukui_ab'in chkf['mat']:
-        coef = 2
-    else:
-        coef = 4
-
-    moval = np.dot(aoval, mocoef)
-    npts, nmo = moval.shape
+    npts = coords.shape[0]
+    nmo = mocoef.shape[1]
     nocc, nvir = len(occ), len(vir)
     nov = nocc * nvir
 
-    blk = max(1, min(int(0.8 * memlimit * 1024 * 1024 / 8 / max(nov, nmo)),
-                     max(1, npts // (4 * size))))    # several blocks per rank
+    blk = max(64, min(2048, int(0.4 * memlimit * 1024**2 / max(8, 8 * max(nov, nmo))),
+                      max(64, npts // max(1, 4 * size))))
 
-    # Distribute over GRID blocks and reduce, so the orbital-pair matrix is
-    # built once in total rather than once per rank.
-    # The buffers are only (nmo x nov) and (nmo x nmo), i.e. small.
     Wf = fxc * weights
-    buf_fia = np.zeros((nmo, nov))
-    buf_fg = np.zeros((nmo, nmo))
+    buf_fia = np.zeros((nmo, nov), dtype=np.float64)
+    buf_fg = np.zeros((nmo, nmo), dtype=np.float64)
     for k, p0 in enumerate(range(0, npts, blk)):
         if k % size != rank:
             continue
         p1 = min(p0 + blk, npts)
-        mo = moval[p0:p1]
-        F = mo * mo                                        # phi_f^2  (b, nmo)
-        FW = F * Wf[p0:p1, None]                           # (b, nmo)
-        pair = (mo[:, occ, None] * mo[:, None, vir]).reshape(p1 - p0, nov)
-        buf_fia += FW.T @ pair                             # (nmo, nov)
-        buf_fg += FW.T @ F                                 # (nmo, nmo)
-    tot_fia = np.empty_like(buf_fia); tot_fg = np.empty_like(buf_fg)
-    comm.Allreduce(buf_fia, tot_fia, op=MPI.SUM)
-    comm.Allreduce(buf_fg, tot_fg, op=MPI.SUM)
-
-    mat_fukui = chkf[f'mat/fukui_{spin}']
-    mat_eta = chkf[f'mat/eta_{spin}']
-    mat_eta_4f = chkf[f'mat/eta_4f_{spin}']
-    for f in range(rank, nmo, size):          # each rank writes its own rows
-        b = tot_fia[f].reshape(nocc, nvir)
-        mat_fukui[f] = mat_fukui[f] + coef * b
-        mat_eta[f] = mat_eta[f] + b
-        mat_eta_4f[f, :] = mat_eta_4f[f, :] + tot_fg[f]
-
-    comm.Barrier()
-    chkf.close()
-    return 0
-
-def mat_orbs_add_fxc_ab(filename, fxc, aoval, mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ab'):
-    if spin not in ('ab', 'ba'):
-        raise ValueError("spin must be 'ab' or 'ba'")
-
-    # grid-blocked GEMMs with the f-rows distributed over ranks; memory bounded
-    # by memlimit
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-
-    moval_a = np.dot(aoval, mocoef_a)
-    moval_b = np.dot(aoval, mocoef_b)
-    if spin == 'ab':
-        mo_f, mo_pair, occ, vir = moval_a, moval_b, occ_b, vir_b
-    else:  # 'ba'
-        mo_f, mo_pair, occ, vir = moval_b, moval_a, occ_a, vir_a
-
-    npts, nmo = mo_f.shape
-    nocc, nvir = len(occ), len(vir)
-    nov = nocc * nvir
-
-    blk = max(1, min(int(0.8 * memlimit * 1024 * 1024 / 8 / max(nov, nmo)),
-                     max(1, npts // (4 * size))))    # several blocks per rank
-
-    # grid-block distribution + reduce (see mat_orbs_add_fxc_aa)
-    Wf = fxc * weights
-    buf_fia = np.zeros((nmo, nov))
-    buf_fg = np.zeros((nmo, nmo))
-    for k, p0 in enumerate(range(0, npts, blk)):
-        if k % size != rank:
-            continue
-        p1 = min(p0 + blk, npts)
-        mf_ = mo_f[p0:p1]
-        mp_ = mo_pair[p0:p1]
-        F = mf_ * mf_                                       # phi_f^2 (f spin)
-        G = mp_ * mp_                                       # phi_g^2 (pair spin)
+        ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+        mo = lib.dot(ao_b, mocoef)
+        F = mo * mo
         FW = F * Wf[p0:p1, None]
-        pair = (mp_[:, occ, None] * mp_[:, None, vir]).reshape(p1 - p0, nov)
-        buf_fia += FW.T @ pair
-        buf_fg += FW.T @ G
+        pair = (mo[:, occ, None] * mo[:, None, vir]).reshape(p1 - p0, nov)
+        lib.dot(FW.T, pair, alpha=1.0, c=buf_fia, beta=1.0)
+        lib.dot(FW.T, F, alpha=1.0, c=buf_fg, beta=1.0)
     tot_fia = np.empty_like(buf_fia); tot_fg = np.empty_like(buf_fg)
     comm.Allreduce(buf_fia, tot_fia, op=MPI.SUM)
     comm.Allreduce(buf_fg, tot_fg, op=MPI.SUM)
@@ -902,7 +895,58 @@ def mat_orbs_add_fxc_ab(filename, fxc, aoval, mocoef_a, mocoef_b, occ_a, vir_a, 
     mat_eta_4f = chkf[f'mat/eta_4f_{spin}']
     for f in range(rank, nmo, size):
         b = tot_fia[f].reshape(nocc, nvir)
-        mat_fukui[f] = mat_fukui[f] + 2 * b
+        mat_fukui[f] = mat_fukui[f] + coef * b
+        mat_eta[f] = mat_eta[f] + b
+        mat_eta_4f[f, :] = mat_eta_4f[f, :] + tot_fg[f]
+
+    comm.Barrier()
+    chkf.close()
+    return 0
+
+def mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc, mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ab'):
+    if spin not in ('ab', 'ba'):
+        raise ValueError("spin must be 'ab' or 'ba'")
+
+    chkf = helper.open_h5(filename, 'a', comm=comm)
+    if spin == 'ab':
+        mocoef_f, mocoef_p, occ, vir = mocoef_a, mocoef_b, occ_b, vir_b
+    else:
+        mocoef_f, mocoef_p, occ, vir = mocoef_b, mocoef_a, occ_a, vir_a
+
+    npts = coords.shape[0]
+    nmo = mocoef_f.shape[1]
+    nocc, nvir = len(occ), len(vir)
+    nov = nocc * nvir
+
+    blk = max(64, min(2048, int(0.4 * memlimit * 1024**2 / max(8, 8 * max(nov, nmo))),
+                      max(64, npts // max(1, 4 * size))))
+
+    Wf = fxc * weights
+    buf_fia = np.zeros((nmo, nov), dtype=np.float64)
+    buf_fg = np.zeros((nmo, nmo), dtype=np.float64)
+    for k, p0 in enumerate(range(0, npts, blk)):
+        if k % size != rank:
+            continue
+        p1 = min(p0 + blk, npts)
+        ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+        mf_ = lib.dot(ao_b, mocoef_f)
+        mp_ = lib.dot(ao_b, mocoef_p)
+        F = mf_ * mf_
+        G = mp_ * mp_
+        FW = F * Wf[p0:p1, None]
+        pair = (mp_[:, occ, None] * mp_[:, None, vir]).reshape(p1 - p0, nov)
+        lib.dot(FW.T, pair, alpha=1.0, c=buf_fia, beta=1.0)
+        lib.dot(FW.T, G, alpha=1.0, c=buf_fg, beta=1.0)
+    tot_fia = np.empty_like(buf_fia); tot_fg = np.empty_like(buf_fg)
+    comm.Allreduce(buf_fia, tot_fia, op=MPI.SUM)
+    comm.Allreduce(buf_fg, tot_fg, op=MPI.SUM)
+
+    mat_fukui = chkf[f'mat/fukui_{spin}']
+    mat_eta = chkf[f'mat/eta_{spin}']
+    mat_eta_4f = chkf[f'mat/eta_4f_{spin}']
+    for f in range(rank, nmo, size):
+        b = tot_fia[f].reshape(nocc, nvir)
+        mat_fukui[f] = mat_fukui[f] + 2.0 * b
         mat_eta[f] = mat_eta[f] + b
         mat_eta_4f[f, :] = mat_eta_4f[f, :] + tot_fg[f]
 
@@ -911,190 +955,199 @@ def mat_orbs_add_fxc_ab(filename, fxc, aoval, mocoef_a, mocoef_b, occ_a, vir_a, 
     return 0
 
 def mat_orbs_deg_avg(filename, nmo, degmo_a, degmo_b):
-
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-
-    mat_fukui_aa = chkf['mat/fukui_aa']
-    mat_eta_aa = chkf['mat/eta_aa']
-    mat_eta_xx_aa = chkf['mat/eta_xx_aa']
-    mat_eta_4f_aa = chkf['mat/eta_4f_aa']
-
     # eta_4f row averaging [start:end, :] touches ALL columns and column
-    # averaging [:, start:end] touches ALL rows, so two ranks handling
-    # different degenerate groups collide, and the row-then-column order is
-    # rank-dependent -> rank 0 performs all averaging (a handful of small
-    # np.mean calls; all ranks still open/close the file collectively as
-    # required by the mpio driver).
-    if rank == 0:
-        for i in range(nmo):
-            deg = degmo_a[i]
-            if deg >= 2:
-                count = int(deg) - 1
-                start = i
-                end = min(i + count + 1, nmo)
-                mat_fukui_aa[start:end] = np.mean(mat_fukui_aa[start:end], axis=0, keepdims=True)
-                mat_eta_aa[start:end] = np.mean(mat_eta_aa[start:end], axis=0, keepdims=True)
-                mat_eta_xx_aa[start:end] = np.mean(mat_eta_xx_aa[start:end], axis=0, keepdims=True)
-                mat_eta_4f_aa[start:end, :] = np.mean(mat_eta_4f_aa[start:end, :], axis=0, keepdims=True)
-                mat_eta_4f_aa[:, start:end] = np.mean(mat_eta_4f_aa[:, start:end], axis=1, keepdims=True)
+    # averaging [:, start:end] touches ALL rows, so rank 0 performs all
+    # averaging via serial HDF5 (avoids uncached mpio column-slice traffic).
+    comm.Barrier()
 
-    if degmo_b is not None:
-        mat_fukui_ab = chkf['mat/fukui_ab']  
-        mat_eta_ab = chkf['mat/eta_ab']      
-        mat_fukui_ba = chkf['mat/fukui_ba']  
-        mat_eta_ba = chkf['mat/eta_ba']      
-        mat_fukui_bb = chkf['mat/fukui_bb']  
-        mat_eta_bb = chkf['mat/eta_bb']      
-        mat_eta_xx_bb = chkf['mat/eta_xx_bb']
-        mat_eta_4f_ab = chkf['mat/eta_4f_ab']
-        mat_eta_4f_ba = chkf['mat/eta_4f_ba']
-        mat_eta_4f_bb = chkf['mat/eta_4f_bb']
-
-        if rank == 0:
+    def _run_rank0():
+        with h5py.File(filename, 'a') as chkf:
+            mat_fukui_aa = chkf['mat/fukui_aa']
+            mat_eta_aa = chkf['mat/eta_aa']
+            mat_eta_xx_aa = chkf['mat/eta_xx_aa']
+            mat_eta_4f_aa = chkf['mat/eta_4f_aa']
             for i in range(nmo):
                 deg = degmo_a[i]
                 if deg >= 2:
                     count = int(deg) - 1
                     start = i
                     end = min(i + count + 1, nmo)
-                    mat_fukui_ab[start:end] = np.mean(mat_fukui_ab[start:end], axis=0, keepdims=True)
-                    mat_eta_ab[start:end] = np.mean(mat_eta_ab[start:end], axis=0, keepdims=True)
-                    mat_eta_4f_ab[start:end, :] = np.mean(mat_eta_4f_ab[start:end, :], axis=0, keepdims=True)
-                    mat_eta_4f_ba[:, start:end] = np.mean(mat_eta_4f_ba[:, start:end], axis=1, keepdims=True)
+                    mat_fukui_aa[start:end] = np.mean(mat_fukui_aa[start:end], axis=0, keepdims=True)
+                    mat_eta_aa[start:end] = np.mean(mat_eta_aa[start:end], axis=0, keepdims=True)
+                    mat_eta_xx_aa[start:end] = np.mean(mat_eta_xx_aa[start:end], axis=0, keepdims=True)
+                    mat_eta_4f_aa[start:end, :] = np.mean(mat_eta_4f_aa[start:end, :], axis=0, keepdims=True)
+                    mat_eta_4f_aa[:, start:end] = np.mean(mat_eta_4f_aa[:, start:end], axis=1, keepdims=True)
 
-            for i in range(nmo):
-                deg = degmo_b[i]
-                if deg >= 2:
-                    count = int(deg) - 1
-                    start = i
-                    end = min(i + count + 1, nmo)
-                    mat_fukui_bb[start:end] = np.mean(mat_fukui_bb[start:end], axis=0, keepdims=True)
-                    mat_eta_bb[start:end] = np.mean(mat_eta_bb[start:end], axis=0, keepdims=True)
-                    mat_fukui_ba[start:end] = np.mean(mat_fukui_ba[start:end], axis=0, keepdims=True)
-                    mat_eta_ba[start:end] = np.mean(mat_eta_ba[start:end], axis=0, keepdims=True)
-                    mat_eta_xx_bb[start:end] = np.mean(mat_eta_xx_bb[start:end], axis=0, keepdims=True)
-                    mat_eta_4f_ab[:, start:end] = np.mean(mat_eta_4f_ab[:, start:end], axis=1, keepdims=True)
-                    mat_eta_4f_ba[start:end, :] = np.mean(mat_eta_4f_ba[start:end, :], axis=0, keepdims=True)
-                    mat_eta_4f_bb[start:end, :] = np.mean(mat_eta_4f_bb[start:end, :], axis=0, keepdims=True)
-                    mat_eta_4f_bb[:, start:end] = np.mean(mat_eta_4f_bb[:, start:end], axis=1, keepdims=True)
-    chkf.flush()
-    comm.Barrier()
-    chkf.close()
+            if degmo_b is not None:
+                mat_fukui_ab = chkf['mat/fukui_ab']
+                mat_eta_ab = chkf['mat/eta_ab']
+                mat_fukui_ba = chkf['mat/fukui_ba']
+                mat_eta_ba = chkf['mat/eta_ba']
+                mat_fukui_bb = chkf['mat/fukui_bb']
+                mat_eta_bb = chkf['mat/eta_bb']
+                mat_eta_xx_bb = chkf['mat/eta_xx_bb']
+                mat_eta_4f_ab = chkf['mat/eta_4f_ab']
+                mat_eta_4f_ba = chkf['mat/eta_4f_ba']
+                mat_eta_4f_bb = chkf['mat/eta_4f_bb']
+
+                for i in range(nmo):
+                    deg = degmo_a[i]
+                    if deg >= 2:
+                        count = int(deg) - 1
+                        start = i
+                        end = min(i + count + 1, nmo)
+                        mat_fukui_ab[start:end] = np.mean(mat_fukui_ab[start:end], axis=0, keepdims=True)
+                        mat_eta_ab[start:end] = np.mean(mat_eta_ab[start:end], axis=0, keepdims=True)
+                        mat_eta_4f_ab[start:end, :] = np.mean(mat_eta_4f_ab[start:end, :], axis=0, keepdims=True)
+                        mat_eta_4f_ba[:, start:end] = np.mean(mat_eta_4f_ba[:, start:end], axis=1, keepdims=True)
+
+                for i in range(nmo):
+                    deg = degmo_b[i]
+                    if deg >= 2:
+                        count = int(deg) - 1
+                        start = i
+                        end = min(i + count + 1, nmo)
+                        mat_fukui_bb[start:end] = np.mean(mat_fukui_bb[start:end], axis=0, keepdims=True)
+                        mat_eta_bb[start:end] = np.mean(mat_eta_bb[start:end], axis=0, keepdims=True)
+                        mat_fukui_ba[start:end] = np.mean(mat_fukui_ba[start:end], axis=0, keepdims=True)
+                        mat_eta_ba[start:end] = np.mean(mat_eta_ba[start:end], axis=0, keepdims=True)
+                        mat_eta_xx_bb[start:end] = np.mean(mat_eta_xx_bb[start:end], axis=0, keepdims=True)
+                        mat_eta_4f_ab[:, start:end] = np.mean(mat_eta_4f_ab[:, start:end], axis=1, keepdims=True)
+                        mat_eta_4f_ba[start:end, :] = np.mean(mat_eta_4f_ba[start:end, :], axis=0, keepdims=True)
+                        mat_eta_4f_bb[start:end, :] = np.mean(mat_eta_4f_bb[start:end, :], axis=0, keepdims=True)
+                        mat_eta_4f_bb[:, start:end] = np.mean(mat_eta_4f_bb[:, start:end], axis=1, keepdims=True)
+        return 0
+
+    helper.run_on_rank0(comm, _run_rank0, bcast_result=False)
     return 0
 
 def mat_orbs(filename, memlimit):
+    mol = helper.load_mol_mpi(filename, comm)
+    with h5py.File(filename, 'r') as chkf:
+        alpha = chkf['scf/dfa_xx'][()]
+        coords = chkf['scf/coords'][:, :]
+        aoval_opt = chkf['scf/aoval'][:, :] if 'aoval' in chkf['scf'] else None
+        weights = chkf['scf/weights'][:]
+        nmo = int(chkf['scf/nmo'][()])
+        occ_a = chkf['scf/occ_a'][()]
+        vir_a = chkf['scf/vir_a'][()]
+        mocoef_a = chkf['scf/mocoef_a'][:, :]
+        degmo_a = chkf['scf/degmo_a'][:]
+        if chkf['scf/wfntyp'][()] == b'U':
+            occ_b = chkf['scf/occ_b'][()]
+            vir_b = chkf['scf/vir_b'][()]
+            mocoef_b = chkf['scf/mocoef_b'][:, :]
+            degmo_b = chkf['scf/degmo_b'][:]
+            fxc = chkf['scf/dfa_fxc'][:, :]
+        else:
+            occ_b = None
+            vir_b = None
+            mocoef_b = None
+            degmo_b = None
+            fxc = chkf['scf/dfa_fxc'][:]
+        coef = 2 if 'pqrs_ab' in chkf['mat'] else 4
+    comm.Barrier()
 
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
-    alpha = chkf['scf/dfa_xx'][()]
-    aoval = chkf['scf/aoval'][:, :]
-    weights = chkf['scf/weights'][:]
-    nmo = chkf['scf/nmo'][()]
-    occ_a = chkf['scf/occ_a'][()]
-    vir_a = chkf['scf/vir_a'][()]
-    mocoef_a = chkf['scf/mocoef_a'][:, :]
-    degmo_a = chkf['scf/degmo_a'][:]
-    if chkf['scf/wfntyp'][()] == b'U':
-        occ_b = chkf['scf/occ_b'][()]
-        vir_b = chkf['scf/vir_b'][()]
-        mocoef_b = chkf['scf/mocoef_b'][:, :]
-        degmo_b = chkf['scf/degmo_b'][:]
-        fxc = chkf['scf/dfa_fxc'][:, :]
-    else:
-        occ_b = None
-        vir_b = None
-        mocoef_b = None
-        degmo_b = None
-        fxc = chkf['scf/dfa_fxc'][:]
+    rdcc = min(512 * 1024**2, max(64 * 1024**2, 2 * nmo * nmo * nmo * 8))
 
-    if 'pqrs_ab'in chkf['mat']:
-        coef = 2
-    else:
-        coef = 4
+    def _fill_same_spin(spin, occ, vir, c_j):
+        my_orbs = [i for i in range(nmo) if i % size == rank]
+        orb_bytes = max(1, (2 * len(occ) * len(vir) + nmo * nmo + nmo) * 8)
+        max_orbs = max(1, int(0.35 * memlimit * 1024**2 // orb_bytes))
+        nsteps = comm.allreduce((len(my_orbs) + max_orbs - 1) // max_orbs, op=MPI.MAX)
+        for step in range(max(1, nsteps)):
+            sub = my_orbs[step * max_orbs:(step + 1) * max_orbs]
+            buf = []
+            if sub:
+                with h5py.File(filename, 'r', rdcc_nbytes=rdcc, rdcc_nslots=100003, rdcc_w0=0.0) as fr:
+                    pqrs = fr[f'mat/pqrs_{spin}']
+                    for i in sub:
+                        s_ii, s_ix = pqrs_diag_slices(pqrs, i, nmo)
+                        ov_ii = s_ii[occ[:, None], vir]
+                        ov_ix = s_ix[occ[:, None], vir]
+                        buf.append((i, c_j * ov_ii - 2 * alpha * ov_ix, ov_ii, s_ix, np.diagonal(s_ii).copy()))
+            comm.Barrier()
+            with helper.open_h5(filename, 'a', comm=comm) as fw:
+                mat_fukui = fw[f'mat/fukui_{spin}']
+                mat_eta = fw[f'mat/eta_{spin}']
+                mat_eta_xx = fw[f'mat/eta_xx_{spin}']
+                mat_eta_4f = fw[f'mat/eta_4f_{spin}']
+                for i, fk_i, et_i, xx_i, d_i in buf:
+                    mat_fukui[i] = fk_i
+                    mat_eta[i] = et_i
+                    mat_eta_xx[i] = xx_i
+                    mat_eta_4f[i, :] = d_i
+            comm.Barrier()
 
     # aa: (fa,fa|ia,aa) (fa,fa|ga,ga)
-    # Only the two (nmo,nmo) slices (ii|rs) and (iq|is) are needed per
-    # orbital, so read exactly those: O(nmo^2) instead of the O(nmo^3) row.
     t0_sub = time.time()
-    pqrs_aa = chkf['mat/pqrs_aa']
-    mat_fukui_aa = chkf['mat/fukui_aa']
-    mat_eta_aa = chkf['mat/eta_aa']
-    mat_eta_4f_aa = chkf['mat/eta_4f_aa']
-    mat_eta_xx_aa = chkf['mat/eta_xx_aa']
-    for i in range(nmo):
-        if i % size != rank:
-            continue
-        s_ii, s_ix = pqrs_diag_slices(pqrs_aa, i, nmo)   # (ii|rs), (iq|is)
-        mat_fukui_aa[i] = coef * s_ii[occ_a[:, None], vir_a] - 2 * alpha * s_ix[occ_a[:, None], vir_a]
-        mat_eta_aa[i] = s_ii[occ_a[:, None], vir_a]
-        mat_eta_xx_aa[i] = s_ix
-        mat_eta_4f_aa[i, :] = np.diagonal(s_ii)
-    comm.Barrier()
+    _fill_same_spin('aa', occ_a, vir_a, coef)
     tprint('  mat_orbs: aa main loop', t0_sub)
     t0_sub = time.time()
 
     if occ_b is not None and vir_b is not None:
-        pqrs_ab = chkf['mat/pqrs_ab']
-        pqrs_bb = chkf['mat/pqrs_bb']
         # ab: (fa,fa|ib,ab) (fa,fa|gb,gb)  AND  ba: (fb,fb|ia,aa) via the same
-        # rows: one pass over the alpha rows of pqrs_ab; row p gives the ab
-        # quantities for f=p directly, and the diagonal over the last two axes
-        # gives the ba data as columns. This avoids slicing pqrs_ab[:, :, i, i],
-        # which would decompress the entire dataset once per orbital.
-        mat_fukui_ab = chkf['mat/fukui_ab']
-        mat_eta_ab = chkf['mat/eta_ab']
-        mat_eta_4f_ab = chkf['mat/eta_4f_ab']
-        mat_fukui_ba = chkf['mat/fukui_ba']
-        mat_eta_ba = chkf['mat/eta_ba']
-        mat_eta_4f_ba = chkf['mat/eta_4f_ba']
+        # rows of pqrs_ab, read with HDF5 chunk caching and written row-aligned.
         occ_a_pos = {int(p): idx for idx, p in enumerate(occ_a)}
-        for p in range(nmo):
-            if p % size != rank:
-                continue
-            need_D = p in occ_a_pos
-            s_pp, D = pqrs_ab_slices(pqrs_ab, p, nmo, need_D)
-            if need_D:                                # D[q, i] = (p q | i i)
-                idx = occ_a_pos[p]
-                mat_fukui_ba[:, idx, :] = 2 * D[vir_a].T
-                mat_eta_ba[:, idx, :] = D[vir_a].T
-            d_pp = np.diagonal(s_pp)                  # (pp|ii)
-            mat_fukui_ab[p] = 2 * s_pp[occ_b[:, None], vir_b]
-            mat_eta_ab[p] = s_pp[occ_b[:, None], vir_b]
-            mat_eta_4f_ab[p, :] = d_pp
-            mat_eta_4f_ba[:, p] = d_pp                # eta_4f_ba = eta_4f_ab^T
+        my_p = [p for p in range(nmo) if p % size == rank]
+        buf_ab = []
+        buf_ba = []
+        loc_eta4f_ab = np.zeros((nmo, nmo), dtype=np.float64)
+        if my_p:
+            with h5py.File(filename, 'r', rdcc_nbytes=rdcc, rdcc_nslots=100003, rdcc_w0=0.0) as fr:
+                pqrs_ab = fr['mat/pqrs_ab']
+                for p in my_p:
+                    need_D = p in occ_a_pos
+                    s_pp, D = pqrs_ab_slices(pqrs_ab, p, nmo, need_D)
+                    if need_D:
+                        idx = occ_a_pos[p]
+                        d_vir = D[vir_a].T.copy()
+                        buf_ba.append((idx, 2 * d_vir, d_vir))
+                    d_pp = np.diagonal(s_pp).copy()
+                    ov_ab = s_pp[occ_b[:, None], vir_b]
+                    buf_ab.append((p, 2 * ov_ab, ov_ab, d_pp))
+                    loc_eta4f_ab[p, :] = d_pp
+        tot_eta4f_ab = np.empty_like(loc_eta4f_ab)
+        comm.Allreduce(loc_eta4f_ab, tot_eta4f_ab, op=MPI.SUM)
+        with helper.open_h5(filename, 'a', comm=comm) as fw:
+            mat_fukui_ab = fw['mat/fukui_ab']
+            mat_eta_ab = fw['mat/eta_ab']
+            mat_eta_4f_ab = fw['mat/eta_4f_ab']
+            mat_fukui_ba = fw['mat/fukui_ba']
+            mat_eta_ba = fw['mat/eta_ba']
+            mat_eta_4f_ba = fw['mat/eta_4f_ba']
+            for p, fk_p, et_p, d_pp in buf_ab:
+                mat_fukui_ab[p] = fk_p
+                mat_eta_ab[p] = et_p
+                mat_eta_4f_ab[p, :] = d_pp
+                mat_eta_4f_ba[p, :] = tot_eta4f_ab[:, p]
+            for idx, fk_col, et_col in buf_ba:
+                mat_fukui_ba[:, idx, :] = fk_col
+                mat_eta_ba[:, idx, :] = et_col
+        comm.Barrier()
         # bb: (fb,fb|ib,ab) (fb,fb|gb,gb)
-        mat_fukui_bb = chkf['mat/fukui_bb']
-        mat_eta_bb = chkf['mat/eta_bb']
-        mat_eta_4f_bb = chkf['mat/eta_4f_bb']
-        mat_eta_xx_bb = chkf['mat/eta_xx_bb']
-        for i in range(nmo):
-            if i % size != rank:
-                continue
-            s_ii, s_ix = pqrs_diag_slices(pqrs_bb, i, nmo)
-            mat_fukui_bb[i] = 2 * s_ii[occ_b[:, None], vir_b] - 2 * alpha * s_ix[occ_b[:, None], vir_b]
-            mat_eta_bb[i] = s_ii[occ_b[:, None], vir_b]
-            mat_eta_xx_bb[i] = s_ix
-            mat_eta_4f_bb[i, :] = np.diagonal(s_ii)
+        _fill_same_spin('bb', occ_b, vir_b, 2)
 
     comm.Barrier()
     tprint('  mat_orbs: ab/ba + bb main loops', t0_sub)
-    chkf.close()
 
     comm.Barrier()   # main loops above wrote rows other ranks will read below
 
     # add fxc to orbital matrices
-    t0_sub = time.time()
-    if mocoef_b is not None and occ_b is not None:
-        mat_orbs_add_fxc_aa(filename, fxc[:,0], aoval, mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')
-        tprint('  mat_orbs: add_fxc aa', t0_sub); t0_sub = time.time()
-        mat_orbs_add_fxc_ab(filename, fxc[:,1], aoval, mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ab')
-        tprint('  mat_orbs: add_fxc ab', t0_sub); t0_sub = time.time()
-        mat_orbs_add_fxc_ab(filename, fxc[:,1], aoval, mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ba')
-        tprint('  mat_orbs: add_fxc ba', t0_sub); t0_sub = time.time()
-        mat_orbs_add_fxc_aa(filename, fxc[:,2], aoval, mocoef_b, occ_b, vir_b, weights, memlimit, spin='bb')
-        tprint('  mat_orbs: add_fxc bb', t0_sub)
-    else:
-        mat_orbs_add_fxc_aa(filename, fxc, aoval, mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')
-        tprint('  mat_orbs: add_fxc aa', t0_sub)
+    if np.any(fxc):
+        t0_sub = time.time()
+        if mocoef_b is not None and occ_b is not None:
+            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc[:, 0], mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')
+            tprint('  mat_orbs: add_fxc aa', t0_sub); t0_sub = time.time()
+            mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc[:, 1], mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ab')
+            tprint('  mat_orbs: add_fxc ab', t0_sub); t0_sub = time.time()
+            mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc[:, 1], mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ba')
+            tprint('  mat_orbs: add_fxc ba', t0_sub); t0_sub = time.time()
+            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc[:, 2], mocoef_b, occ_b, vir_b, weights, memlimit, spin='bb')
+            tprint('  mat_orbs: add_fxc bb', t0_sub)
+        else:
+            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc, mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')
+            tprint('  mat_orbs: add_fxc aa', t0_sub)
     comm.Barrier()
     # average the degeneracy 
     mat_orbs_deg_avg(filename, nmo, degmo_a, degmo_b)
@@ -1106,11 +1159,13 @@ def cg_prec_pure(fp):
     nvir_a = len(fp['scf/vir_a'][()])
     mat_cp = fp['mat/cp_aa']
 
-    # one row slab (= one HDF5 chunk) per occupied index, then take the
-    # diagonal in memory (a single-element read would pull the whole chunk)
+    # one row slab (= one HDF5 chunk) per occupied index on rank 0, then
+    # broadcast the diagonal vector so all ranks avoid redundant NFS reads
     prec = np.empty((nocc_a * nvir_a), dtype=np.float64)
-    for i in range(nocc_a):
-        prec[i * nvir_a:(i + 1) * nvir_a] = np.diagonal(mat_cp[i][:, i, :])
+    if rank == 0:
+        for i in range(nocc_a):
+            prec[i * nvir_a:(i + 1) * nvir_a] = np.diagonal(mat_cp[i][:, i, :])
+    comm.Bcast(prec, root=0)
     if np.any(np.abs(prec) < 1e-10):
         raise RuntimeError(
             f"CP matrix has {int(np.sum(np.abs(prec) < 1e-10))} (near-)zero "
@@ -1135,13 +1190,15 @@ def cg_prec_mix(fp):
     mat_cp_aa = fp['mat/cp_aa']
     mat_cp_bb = fp['mat/cp_bb']
 
-    # row slabs instead of nov scalar reads (see cg_prec_pure)
+    # row slabs on rank 0, then broadcast (see cg_prec_pure)
     prec = np.empty((nocc_a * nvir_a + nocc_b * nvir_b), dtype=np.float64)
-    for i in range(nocc_a):
-        prec[i * nvir_a:(i + 1) * nvir_a] = np.diagonal(mat_cp_aa[i][:, i, :])
-    off = nocc_a * nvir_a
-    for i in range(nocc_b):
-        prec[off + i * nvir_b:off + (i + 1) * nvir_b] = np.diagonal(mat_cp_bb[i][:, i, :])
+    if rank == 0:
+        for i in range(nocc_a):
+            prec[i * nvir_a:(i + 1) * nvir_a] = np.diagonal(mat_cp_aa[i][:, i, :])
+        off = nocc_a * nvir_a
+        for i in range(nocc_b):
+            prec[off + i * nvir_b:off + (i + 1) * nvir_b] = np.diagonal(mat_cp_bb[i][:, i, :])
+    comm.Bcast(prec, root=0)
     if np.any(np.abs(prec) < 1e-10):
         raise RuntimeError(
             f"CP matrix has {int(np.sum(np.abs(prec) < 1e-10))} (near-)zero "
@@ -1158,8 +1215,63 @@ def cg_prec_mix(fp):
     prec = 1.0 / np.abs(prec)
     return prec, indefinite
 
+def _bcast_cp_block(dset, shape):
+    arr = np.empty(shape, dtype=np.float64)
+    if rank == 0:
+        arr[...] = dset[...].reshape(shape)
+    comm.Bcast(arr, root=0)
+    return arr
+
+def _make_matvec_pure(mat_cp, nocc, nvir, memlimit):
+    nov = nocc * nvir
+    if nov * nov * 8 / 1024**2 <= 0.7 * memlimit:
+        M_mem = _bcast_cp_block(mat_cp, (nov, nov))
+        def matvec(x_1d):
+            return M_mem @ x_1d
+        return matvec
+    def matvec(x_1d):
+        # one row slab per occupied index (= one HDF5 chunk) + dgemv; a
+        # per-(i,a) read would decompress each chunk nvir times per matvec
+        y_2d = np.empty((nocc, nvir))
+        for i in range(nocc):
+            y_2d[i] = mat_cp[i].reshape(nvir, nov) @ x_1d
+        return y_2d.ravel()
+    return matvec
+
+def _make_matvec_mix(mat_cp_aa, mat_cp_ab, mat_cp_bb, nocc_a, nvir_a, nocc_b, nvir_b, memlimit):
+    nov_a = nocc_a * nvir_a
+    nov_b = nocc_b * nvir_b
+    need_mb = (nov_a * nov_a + nov_a * nov_b + nov_b * nov_b) * 8 / 1024**2
+    if need_mb <= 0.7 * memlimit:
+        Maa = _bcast_cp_block(mat_cp_aa, (nov_a, nov_a))
+        Mab = _bcast_cp_block(mat_cp_ab, (nov_a, nov_b))
+        Mbb = _bcast_cp_block(mat_cp_bb, (nov_b, nov_b))
+        def matvec(x_1d):
+            xa = x_1d[:nov_a]
+            xb = x_1d[nov_a:]
+            ya = Maa @ xa + Mab @ xb
+            yb = Mab.T @ xa + Mbb @ xb
+            return np.concatenate((ya, yb))
+        return matvec
+    def matvec(x_1d):
+        x_2d_a = x_1d[:nov_a].reshape(nocc_a, nvir_a)
+        x_2d_b = x_1d[nov_a:].reshape(nocc_b, nvir_b)
+        y_2d_a = np.zeros_like(x_2d_a)
+        y_2d_b = np.zeros_like(x_2d_b)
+        xa_f = x_2d_a.ravel()
+        xb_f = x_2d_b.ravel()
+        for i in range(nocc_a):
+            y_2d_a[i] = mat_cp_aa[i].reshape(nvir_a, nov_a) @ xa_f
+            Bi = mat_cp_ab[i].reshape(nvir_a, nov_b)
+            y_2d_a[i] += Bi @ xb_f
+            y_2d_b += (Bi.T @ x_2d_a[i]).reshape(nocc_b, nvir_b)
+        for i in range(nocc_b):
+            y_2d_b[i] += mat_cp_bb[i].reshape(nvir_b, nov_b) @ xb_f
+        return np.concatenate((y_2d_a.ravel(), y_2d_b.ravel()))
+    return matvec
+
 def mat_u_mk_pure(filename, memlimit=800, solver='auto'):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
 
     mat_cp = chkf['mat/cp_aa']
     mat_fukui = chkf['mat/fukui_aa']
@@ -1190,13 +1302,7 @@ def mat_u_mk_pure(filename, memlimit=800, solver='auto'):
     prec_op = LinearOperator((nocc * nvir, nocc * nvir), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
-    def matvec_mk_pure(x_1d):
-        # one row slab per occupied index (= one HDF5 chunk) + dgemv; a
-        # per-(i,a) read would decompress each chunk nvir times per matvec
-        y_2d = np.empty((nocc, nvir))
-        for i in range(nocc):
-            y_2d[i] = mat_cp[i].reshape(nvir, nocc * nvir) @ x_1d
-        return y_2d.ravel()
+    matvec_mk_pure = _make_matvec_pure(mat_cp, nocc, nvir, memlimit)
 
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_mk_pure, dtype=np.float64)
 
@@ -1236,7 +1342,7 @@ def mat_u_mk_pure(filename, memlimit=800, solver='auto'):
     return 0
 
 def mat_u_mk_mix(filename, memlimit=800, solver='auto'):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     mat_cp_aa = chkf['mat/cp_aa']
     mat_cp_ab = chkf['mat/cp_ab']
     mat_cp_bb = chkf['mat/cp_bb']
@@ -1288,28 +1394,8 @@ def mat_u_mk_mix(filename, memlimit=800, solver='auto'):
     prec_op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
-    def matvec_mk_mix(x_1d):
-        x_2d_a = x_1d[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
-        x_2d_b = x_1d[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
-        y_2d_a = np.zeros_like(x_2d_a)
-        y_2d_b = np.zeros_like(x_2d_b)
-        # ONE pass over the row slabs of cp_aa / cp_ab / cp_bb, all dgemv.
-        # Both M_ab x_b and M_ab^T x_a are accumulated from the SAME slab of
-        # cp_ab, so no column access is needed -- a column read mat_cp_ab[:, :,
-        # i, a] would stride across every chunk of cp_ab, nov_b times per matvec.
-        nov_a_ = nocc_a * nvir_a
-        nov_b_ = nocc_b * nvir_b
-        xa_f = x_2d_a.ravel()
-        xb_f = x_2d_b.ravel()
-        for i in range(nocc_a):
-            y_2d_a[i] = mat_cp_aa[i].reshape(nvir_a, nov_a_) @ xa_f
-            Bi = mat_cp_ab[i].reshape(nvir_a, nov_b_)
-            y_2d_a[i] += Bi @ xb_f
-            y_2d_b += (Bi.T @ x_2d_a[i]).reshape(nocc_b, nvir_b)
-        for i in range(nocc_b):
-            y_2d_b[i] += mat_cp_bb[i].reshape(nvir_b, nov_b_) @ xb_f
-
-        return np.concatenate((y_2d_a.ravel(), y_2d_b.ravel()))
+    matvec_mk_mix = _make_matvec_mix(mat_cp_aa, mat_cp_ab, mat_cp_bb,
+                                     nocc_a, nvir_a, nocc_b, nvir_b, memlimit)
 
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_mk_mix, dtype=np.float64)
 
@@ -1364,7 +1450,7 @@ def mat_u_mk_mix(filename, memlimit=800, solver='auto'):
     return 0
 
 def mat_u_ms_pure(filename, memlimit=800, solver='auto'):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     mat_cp = chkf['mat/cp_aa']
     aom = chkf['mat/aom_a']
     natm, nocc, nvir = aom.shape
@@ -1394,13 +1480,7 @@ def mat_u_ms_pure(filename, memlimit=800, solver='auto'):
     prec_op = LinearOperator((nocc * nvir, nocc * nvir), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
-    def matvec_ms_pure(x_1d):
-        # one row slab per occupied index (= one HDF5 chunk) + dgemv; a
-        # per-(i,a) read would decompress each chunk nvir times per matvec
-        y_2d = np.empty((nocc, nvir))
-        for i in range(nocc):
-            y_2d[i] = mat_cp[i].reshape(nvir, nocc * nvir) @ x_1d
-        return y_2d.ravel()
+    matvec_ms_pure = _make_matvec_pure(mat_cp, nocc, nvir, memlimit)
 
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_ms_pure, dtype=np.float64)
 
@@ -1438,7 +1518,7 @@ def mat_u_ms_pure(filename, memlimit=800, solver='auto'):
     return 0
 
 def mat_u_ms_mix(filename, memlimit=800, solver='auto'):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     mat_cp_aa = chkf['mat/cp_aa']
     mat_cp_ab = chkf['mat/cp_ab']
     mat_cp_bb = chkf['mat/cp_bb']
@@ -1476,28 +1556,8 @@ def mat_u_ms_mix(filename, memlimit=800, solver='auto'):
     prec_op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
-    def matvec_ms_mix(x_1d):
-        x_2d_a = x_1d[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
-        x_2d_b = x_1d[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
-        y_2d_a = np.zeros_like(x_2d_a)
-        y_2d_b = np.zeros_like(x_2d_b)
-        # ONE pass over the row slabs of cp_aa / cp_ab / cp_bb, all dgemv.
-        # Both M_ab x_b and M_ab^T x_a are accumulated from the SAME slab of
-        # cp_ab, so no column access is needed -- a column read mat_cp_ab[:, :,
-        # i, a] would stride across every chunk of cp_ab, nov_b times per matvec.
-        nov_a_ = nocc_a * nvir_a
-        nov_b_ = nocc_b * nvir_b
-        xa_f = x_2d_a.ravel()
-        xb_f = x_2d_b.ravel()
-        for i in range(nocc_a):
-            y_2d_a[i] = mat_cp_aa[i].reshape(nvir_a, nov_a_) @ xa_f
-            Bi = mat_cp_ab[i].reshape(nvir_a, nov_b_)
-            y_2d_a[i] += Bi @ xb_f
-            y_2d_b += (Bi.T @ x_2d_a[i]).reshape(nocc_b, nvir_b)
-        for i in range(nocc_b):
-            y_2d_b[i] += mat_cp_bb[i].reshape(nvir_b, nov_b_) @ xb_f
-
-        return np.concatenate((y_2d_a.ravel(), y_2d_b.ravel()))
+    matvec_ms_mix = _make_matvec_mix(mat_cp_aa, mat_cp_ab, mat_cp_bb,
+                                     nocc_a, nvir_a, nocc_b, nvir_b, memlimit)
 
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_ms_mix, dtype=np.float64)
 
@@ -1539,8 +1599,9 @@ def mat_u_ms_mix(filename, memlimit=800, solver='auto'):
     return 0
 
 def cub_u_ms_pure(filename, grids, memlimit=800, solver='auto'):
-    mol = lib.chkfile.load_mol(filename)
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    _refresh_mpi()
+    mol = helper.load_mol_mpi(filename, comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     occ = chkf['scf/occ_a'][()]
     vir = chkf['scf/vir_a'][()]
     nocc, nvir = len(occ), len(vir)
@@ -1587,13 +1648,7 @@ def cub_u_ms_pure(filename, grids, memlimit=800, solver='auto'):
     prec_op = LinearOperator((nocc * nvir, nocc * nvir), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
-    def matvec_ms_pure(x_1d):
-        # one row slab per occupied index (= one HDF5 chunk) + dgemv; a
-        # per-(i,a) read would decompress each chunk nvir times per matvec
-        y_2d = np.empty((nocc, nvir))
-        for i in range(nocc):
-            y_2d[i] = mat_cp[i].reshape(nvir, nocc * nvir) @ x_1d
-        return y_2d.ravel()
+    matvec_ms_pure = _make_matvec_pure(mat_cp, nocc, nvir, memlimit)
 
     op = LinearOperator((nocc * nvir, nocc * nvir), matvec=matvec_ms_pure, dtype=np.float64)
 
@@ -1638,8 +1693,9 @@ def cub_u_ms_pure(filename, grids, memlimit=800, solver='auto'):
     return 0
 
 def cub_u_ms_mix(filename, grids, memlimit=800, solver='auto'):
-    mol = lib.chkfile.load_mol(filename)
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    _refresh_mpi()
+    mol = helper.load_mol_mpi(filename, comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     mat_cp_aa = chkf['mat/cp_aa']
     mat_cp_ab = chkf['mat/cp_ab']
     mat_cp_bb = chkf['mat/cp_bb']
@@ -1697,28 +1753,8 @@ def cub_u_ms_mix(filename, grids, memlimit=800, solver='auto'):
     prec_op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=apply_prec, dtype=np.float64)
 
     # define conjugate gradient method
-    def matvec_ms_mix(x_1d):
-        x_2d_a = x_1d[:nocc_a * nvir_a].reshape(nocc_a, nvir_a)
-        x_2d_b = x_1d[nocc_a * nvir_a:].reshape(nocc_b, nvir_b)
-        y_2d_a = np.zeros_like(x_2d_a)
-        y_2d_b = np.zeros_like(x_2d_b)
-        # ONE pass over the row slabs of cp_aa / cp_ab / cp_bb, all dgemv.
-        # Both M_ab x_b and M_ab^T x_a are accumulated from the SAME slab of
-        # cp_ab, so no column access is needed -- a column read mat_cp_ab[:, :,
-        # i, a] would stride across every chunk of cp_ab, nov_b times per matvec.
-        nov_a_ = nocc_a * nvir_a
-        nov_b_ = nocc_b * nvir_b
-        xa_f = x_2d_a.ravel()
-        xb_f = x_2d_b.ravel()
-        for i in range(nocc_a):
-            y_2d_a[i] = mat_cp_aa[i].reshape(nvir_a, nov_a_) @ xa_f
-            Bi = mat_cp_ab[i].reshape(nvir_a, nov_b_)
-            y_2d_a[i] += Bi @ xb_f
-            y_2d_b += (Bi.T @ x_2d_a[i]).reshape(nocc_b, nvir_b)
-        for i in range(nocc_b):
-            y_2d_b[i] += mat_cp_bb[i].reshape(nvir_b, nov_b_) @ xb_f
-
-        return np.concatenate((y_2d_a.ravel(), y_2d_b.ravel()))
+    matvec_ms_mix = _make_matvec_mix(mat_cp_aa, mat_cp_ab, mat_cp_bb,
+                                     nocc_a, nvir_a, nocc_b, nvir_b, memlimit)
 
     op = LinearOperator((nocc_a * nvir_a + nocc_b * nvir_b, nocc_a * nvir_a + nocc_b * nvir_b), matvec=matvec_ms_mix, dtype=np.float64)
 
@@ -1774,7 +1810,7 @@ def fukuimat(filename, degmo, occ, vir, spin):
     occ, vir: occupied and virtual orbital list of \tau spin
     spin: aa, ab, ba, bb
     '''
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     nmo = len(occ) + len(vir)
     arr = np.arange(nmo)
     mat_u = chkf[f'mat/u_mk_{spin}']
@@ -1808,7 +1844,7 @@ def fukuimat(filename, degmo, occ, vir, spin):
     return 0
 
 def mat_fmat(filename):
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     occ_a = chkf['scf/occ_a'][()]
     vir_a = chkf['scf/vir_a'][()]
     degmo_a = chkf['scf/degmo_a'][:]
@@ -1832,14 +1868,14 @@ def mat_fmat(filename):
 
 def mat_eri(filename, memlimit):
 
-    mol = lib.chkfile.load_mol(filename)
+    mol = helper.load_mol_mpi(filename, comm)
     bset = mol.ao_loc
     block = int(0.8 * memlimit * 1024 * 1024 / 8 / bset[-1] / bset[-1])
     nshl = len(bset) - 1
     edges = np.array([(i, min(i + block, nshl)) for i in range(0, nshl, block)])
     shl_blocks = np.array([(i0, i1, j0, j1) for (i0, i1) in edges for (j0, j1) in edges], dtype=np.int32)
 
-    chkf = h5py.File(filename, 'a', driver='mpio', comm=comm)
+    chkf = helper.open_h5(filename, 'a', comm=comm)
     for idx, (i0, i1, j0, j1) in enumerate(shl_blocks):
         if idx % size == rank:
             istart, iend = bset[i0], bset[i1]
@@ -1856,12 +1892,16 @@ def cdmft_kernel(filename, memlimit, solver='auto', ao2mo_impl='pyscf'):
     '''
     Kernel to compute the coupled-perturbed, Fukui and Hardness matrices from CDMFT
     '''
-    with h5py.File(filename, 'a', driver='mpio', comm=comm) as chkf:
+    _refresh_mpi()
+    with helper.open_h5(filename, 'a', comm=comm) as chkf:
         wfntyp = chkf['scf/wfntyp'][()] # b'R', b'U', b'RO'
 
     t0 = time.time()
-    dataio.cdmft_create_raw_all(filename, need_eri_pqrs=(ao2mo_impl != 'pyscf'))
-    comm.Barrier()
+    helper.run_on_rank0(
+        comm,
+        lambda: dataio.cdmft_create_raw_all(filename, need_eri_pqrs=(ao2mo_impl != 'pyscf')),
+        bcast_result=False,
+    )
     tprint('dataset creation', t0)
 
     # NOTE: pqrs is NEVER compressed -- nothing reads it after mat_orbs, and it
@@ -1881,7 +1921,7 @@ def cdmft_kernel(filename, memlimit, solver='auto', ao2mo_impl='pyscf'):
         tprint('AO to MO transformation', t0)
 
     t0 = time.time()
-    mat_cp_add_jk(filename)
+    mat_cp_add_jk(filename, memlimit)
     tprint('CP matrix: J/K assembly', t0)
     t0 = time.time()
     mat_cp_add_epsilon(filename)
@@ -1897,9 +1937,7 @@ def cdmft_kernel(filename, memlimit, solver='auto', ao2mo_impl='pyscf'):
     mat_orbs(filename, memlimit)
     tprint('orbital matrices (K^f, K^eta)', t0)
     t0 = time.time()
-    if rank == 0:
-        dataio.mat_orbs_compress_gzip(filename)
-    comm.Barrier()
+    helper.run_on_rank0(comm, lambda: dataio.mat_orbs_compress_gzip(filename), bcast_result=False)
     tprint('orbital matrices compression', t0)
 
 
@@ -1907,9 +1945,7 @@ def cdmft_kernel(filename, memlimit, solver='auto', ao2mo_impl='pyscf'):
     mat_aom(filename, memlimit)
     tprint('atomic overlap matrices (S^A)', t0)
     t0 = time.time()
-    if rank == 0:
-        dataio.mat_aom_compress_gzip(filename)
-    comm.Barrier()
+    helper.run_on_rank0(comm, lambda: dataio.mat_aom_compress_gzip(filename), bcast_result=False)
     tprint('atomic overlap gzip compression', t0)
 
     t0 = time.time()
@@ -1925,26 +1961,20 @@ def cdmft_kernel(filename, memlimit, solver='auto', ao2mo_impl='pyscf'):
         mat_u_mk_pure(filename, memlimit, solver)
     tprint('U matrices: MU=K solve', t0)
     t0 = time.time()
-    if rank == 0:
-        dataio.mat_u_compress_gzip(filename)
-    comm.Barrier()
+    helper.run_on_rank0(comm, lambda: dataio.mat_u_compress_gzip(filename), bcast_result=False)
     tprint('U matrices gzip compression', t0)
 
     # cp_* is compressed only now, i.e. after every solver has finished
     # reading it
     t0 = time.time()
-    if rank == 0:
-        dataio.mat_cp_compress_gzip(filename)
-    comm.Barrier()
+    helper.run_on_rank0(comm, lambda: dataio.mat_cp_compress_gzip(filename), bcast_result=False)
     tprint('CP matrix gzip compression', t0)
 
     t0 = time.time()
     mat_fmat(filename)
     tprint('Fukui matrix construction', t0)
     t0 = time.time()
-    if rank == 0:
-        dataio.fmat_compress_gzip(filename)
-    comm.Barrier()
+    helper.run_on_rank0(comm, lambda: dataio.fmat_compress_gzip(filename), bcast_result=False)
     tprint('Fukui matrix gzip compression', t0)
 
     # TO DO: mat_lrm(filename) # to be implemented
@@ -2041,7 +2071,7 @@ def cdft_n2v0(fp, wfntyp):
         if alpha != 0:
             uu = fp['mat/fmat_aa'][:]
             fe = fp['mat/eta_xx_aa'][:]
-            ret_aa -= alpha * np.einsum('pij,qij->pq', uu, fe)
+            ret_aa -= 0.5 * alpha * np.einsum('pij,qij->pq', uu, fe)
         ret_ab = ret_ba = ret_bb = None
     elif wfntyp == b'U':
         # alpha-alpha spin hardness
@@ -2082,6 +2112,14 @@ def cdft_n2v0(fp, wfntyp):
             uu = fp['mat/fmat_aa'][:]
             fe = fp['mat/eta_xx_aa'][:]
             ret_aa -= alpha * np.einsum('pij,qij->pq', uu, fe)
+            # alpha-beta spin (beta density relaxation enters beta exchange)
+            uu = fp['mat/fmat_ab'][:]
+            fe = fp['mat/eta_xx_bb'][:]
+            ret_ab -= alpha * np.einsum('pij,qij->pq', uu, fe)
+            # beta-alpha spin (alpha density relaxation enters alpha exchange)
+            uu = fp['mat/fmat_ba'][:]
+            fe = fp['mat/eta_xx_aa'][:]
+            ret_ba -= alpha * np.einsum('pij,qij->pq', uu, fe)
             # beta-beta spin
             uu = fp['mat/fmat_bb'][:]
             fe = fp['mat/eta_xx_bb'][:]
@@ -2098,28 +2136,29 @@ def cdft_kernel(filename):
     '''
     Kernel function to evaluate CDFT response functions
     '''
+    _refresh_mpi()
     t0 = time.time()
-    if rank == 0:
+
+    def _run_rank0():
         dataio.cdft_create_compress(filename)
-        chkf = h5py.File(filename, 'a')
+        with h5py.File(filename, 'a') as chkf:
+            wfntyp = chkf['scf/wfntyp'][()]
+            lrf_a, lrf_b = cdft_n0v2(chkf, wfntyp)
+            ff_a, ff_b = cdft_n1v1(chkf, wfntyp)
+            eta_aa, eta_ab, eta_ba, eta_bb = cdft_n2v0(chkf, wfntyp)
+            chkf['cdft/lrf_a'][:, :] = lrf_a
+            chkf['cdft/ff_a'][:, :] = ff_a
+            chkf['cdft/eta_aa'][:, :] = eta_aa
+            if wfntyp == b'U':
+                chkf['cdft/lrf_b'][:, :] = lrf_b
+                chkf['cdft/ff_b'][:, :] = ff_b
+                chkf['cdft/eta_ab'][:, :] = eta_ab
+                chkf['cdft/eta_ba'][:, :] = eta_ba
+                chkf['cdft/eta_bb'][:, :] = eta_bb
+        return 0
 
-        lrf_a, lrf_b = cdft_n0v2(chkf, chkf['scf/wfntyp'][()])
-        ff_a, ff_b = cdft_n1v1(chkf, chkf['scf/wfntyp'][()])
-        eta_aa, eta_ab, eta_ba, eta_bb = cdft_n2v0(chkf, chkf['scf/wfntyp'][()])
-        chkf['cdft/lrf_a'][:, :] = lrf_a
-        chkf['cdft/ff_a'][:, :] = ff_a
-        chkf['cdft/eta_aa'][:, :] = eta_aa
-        if chkf['scf/wfntyp'][()] == b'U':
-            chkf['cdft/lrf_b'][:, :] = lrf_b
-            chkf['cdft/ff_b'][:, :] = ff_b
-            chkf['cdft/eta_ab'][:, :] = eta_ab
-            chkf['cdft/eta_ba'][:, :] = eta_ba
-            chkf['cdft/eta_bb'][:, :] = eta_bb
-
-        chkf.close()
-    comm.Barrier()
-    if rank == 0:
-        print(f"  [time] {'CDFT descriptor contraction':<42s} {time.time() - t0:9.2f} s", flush=True)
+    helper.run_on_rank0(comm, _run_rank0, bcast_result=False)
+    tprint('CDFT descriptor contraction', t0)
 
     return 0
 
@@ -2185,6 +2224,7 @@ def eval_acdft(filename, memlimit=800, compress=1, compress_filter='gzip',
     if solver not in ('auto', 'direct', 'cg'):
         raise ValueError("solver must be 'auto', 'direct' or 'cg'")
 
+    _refresh_mpi()
     comm.Barrier()
     t_total = time.time()
 
@@ -2193,9 +2233,7 @@ def eval_acdft(filename, memlimit=800, compress=1, compress_filter='gzip',
     # start from a clean slate: without this, create_dataset would fail on a
     # checkpoint that already contains results
     t0 = time.time()
-    if rank == 0:
-        dataio.reset_output(filename, repack=True)
-    comm.Barrier()
+    helper.run_on_rank0(comm, lambda: dataio.reset_output(filename, repack=True), bcast_result=False)
 
     if rank == 0:
         print("Starting to compute CDMFT matrices...")
@@ -2216,9 +2254,11 @@ def eval_acdft(filename, memlimit=800, compress=1, compress_filter='gzip',
 
     if cleanup:
         t0 = time.time()
-        if rank == 0:
-            dataio.cleanup_intermediates(filename, repack=repack)
-        comm.Barrier()
+        helper.run_on_rank0(
+            comm,
+            lambda: dataio.cleanup_intermediates(filename, repack=repack),
+            bcast_result=False,
+        )
         tprint('cleanup (delete eri/pqrs' + (' + repack)' if repack else ')'), t0)
 
     if rank == 0:

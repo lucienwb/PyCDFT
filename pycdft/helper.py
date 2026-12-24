@@ -12,11 +12,145 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import numpy as np
-from pyscf import dft, lib
+import os
+import sys
 import h5py
-from scipy.sparse.linalg import LinearOperator, cg
-import pylibxc
+import numpy as np
+from pyscf import dft, gto, lib
+
+
+class _SerialComm:
+    def Get_rank(self):
+        return 0
+
+    def Get_size(self):
+        return 1
+
+    def Barrier(self):
+        return None
+
+    def bcast(self, obj, root=0):
+        return obj
+
+    def Bcast(self, buf, root=0):
+        return None
+
+    def gather(self, obj, root=0):
+        return [obj]
+
+    def allreduce(self, obj, op=None):
+        return obj
+
+    def Allreduce(self, sendbuf, recvbuf, op=None):
+        recvbuf[...] = sendbuf
+
+
+class _SerialMPI:
+    SUM = "SUM"
+    MAX = "MAX"
+    MIN = "MIN"
+    COMM_WORLD = _SerialComm()
+
+
+_MPI_ENV_VARS = (
+    "OMPI_COMM_WORLD_SIZE",
+    "OMPI_COMM_WORLD_RANK",
+    "PMI_SIZE",
+    "PMI_RANK",
+    "PMI_LOCAL_SIZE",
+    "PMI_FD",
+    "PMIX_RANK",
+    "PMIX_NAMESPACE",
+    "MV2_COMM_WORLD_SIZE",
+    "MV2_COMM_WORLD_RANK",
+    "MPI_LOCALNRANKS",
+    "MPI_LOCALRANKID",
+    "HYDRA_CONTROL_FD",
+    "PALS_RANKID",
+    "ALPS_APP_PE",
+    "MSMPI_RANK",
+    "MSMPI_LOCALRANK",
+)
+
+
+def _mpi_launcher_detected():
+    mpi_mod = sys.modules.get("mpi4py.MPI")
+    if mpi_mod is not None:
+        try:
+            if mpi_mod.Is_initialized():
+                return True
+        except Exception:
+            pass
+    for var in _MPI_ENV_VARS:
+        if os.environ.get(var):
+            return True
+    if os.environ.get("SLURM_STEP_ID"):
+        ntasks = os.environ.get("SLURM_NTASKS", "1").strip()
+        if ntasks.isdigit() and int(ntasks) > 1:
+            return True
+    procid = os.environ.get("SLURM_PROCID", "").strip()
+    if procid.isdigit() and int(procid) > 0:
+        return True
+    return False
+
+
+def get_mpi():
+    if _mpi_launcher_detected():
+        try:
+            from mpi4py import MPI as _MPI
+            comm = _MPI.COMM_WORLD
+            return _MPI, comm, comm.Get_rank(), comm.Get_size()
+        except ImportError:
+            pass
+    comm = _SerialMPI.COMM_WORLD
+    return _SerialMPI, comm, 0, 1
+
+
+def run_on_rank0(comm, fn, *args, bcast_result=False, **kwargs):
+    """
+    Execute `fn(*args, **kwargs)` on rank 0 while synchronizing all MPI ranks.
+    If rank 0 raises an exception, broadcast and re-raise it on all ranks so
+    collective execution never deadlocks at `comm.Barrier()`.
+    """
+    if comm is None or comm.Get_size() <= 1:
+        return fn(*args, **kwargs)
+    err = None
+    res = None
+    if comm.Get_rank() == 0:
+        try:
+            res = fn(*args, **kwargs)
+        except BaseException as exc:
+            err = exc
+    err = comm.bcast(err, root=0)
+    if err is not None:
+        raise err
+    if bcast_result:
+        return comm.bcast(res, root=0)
+    comm.Barrier()
+    return res
+
+
+def open_h5(filename, mode="a", comm=None):
+    if comm is not None and comm.Get_size() > 1:
+        if not getattr(h5py.get_config(), "mpi", False):
+            raise RuntimeError(
+                "Multi-rank MPI execution requires an MPI-enabled h5py build "
+                "(e.g. conda install -c conda-forge 'h5py=*=mpi*'), or run serially."
+            )
+        return h5py.File(filename, mode, driver="mpio", comm=comm)
+    return h5py.File(filename, mode)
+
+
+def load_mol_mpi(filename, comm=None):
+    """
+    Load `pyscf.gto.Mole` on rank 0 and broadcast to all MPI ranks so HDF5
+    file locking is never contended across ranks or nodes.
+    """
+    if comm is None or comm.Get_size() <= 1:
+        return lib.chkfile.load_mol(filename)
+    mol_str = run_on_rank0(comm, lambda: lib.chkfile.load_mol(filename).dumps(), bcast_result=True)
+    return gto.loads(mol_str)
+
 
 def check_wfn_type(mf):
     moocc = mf.mo_occ
@@ -27,10 +161,10 @@ def check_wfn_type(mf):
     else:
         return "R"
 
+
 def get_degeneracy(moene, th=1e-4):
     nmo = len(moene)
     degmo = np.zeros(nmo)
-    # get degeneracy 
     for i in range(nmo):
         dd = 0
         for j in range(i, nmo):
@@ -39,93 +173,61 @@ def get_degeneracy(moene, th=1e-4):
             else:
                 break
         degmo[i] = dd
-    # sort degeneracy occupied
     for i in range(nmo):
         val = degmo[i]
         if val >= 2:
             count = int(val) - 1
-            degmo[i+1:i+1+count] = 0.0
+            degmo[i + 1 : i + 1 + count] = 0.0
     return degmo
 
-def eval_fxc(mf, exchange, correlation, dfa_type, spin='unpolarized'):
-    # return eval_fxc_old(mf, exchange, correlation, dfa_type, spin)
+
+def eval_fxc(mf, exchange, correlation, dfa_type, spin="unpolarized"):
     return eval_fxc_pyscf(mf, exchange, correlation, dfa_type, spin)
 
-def eval_fxc_pyscf(mf, exchange, correlation, dfa_type, spin='unpolarized'):
 
-    if dfa_type == 'LDA':
+def eval_fxc_pyscf(mf, exchange, correlation, dfa_type, spin="unpolarized"):
+    ngrid = len(mf.grids.weights)
+    if str(dfa_type).upper() == "HF":
+        return np.zeros((ngrid, 3), dtype=np.float64) if spin == "polarized" else np.zeros(ngrid, dtype=np.float64)
+
+    if dfa_type == "LDA":
         level = 0
-    elif dfa_type == 'GGA':
+    elif dfa_type == "GGA":
         level = 1
-    elif dfa_type == 'mGGA':
-        level = 2
-        raise NotImplementedError('mGGA functional is not implemented yet!')
-
-    aoval = dft.numint.eval_ao(mf.mol, mf.grids.coords, deriv=level)
-
-    if spin == 'unpolarized':
-        rho = dft.numint.eval_rho(mf.mol, aoval, mf.make_rdm1(), xctype=dfa_type)
-        fxc = dft.libxc.eval_xc(exchange, rho, spin=0, deriv=2)
-        if correlation is not None:
-            fxc += dft.libxc.eval_xc(correlation, rho, spin=0, deriv=2)
-
-    if spin == 'polarized':
-        rho_a = dft.numint.eval_rho(mf.mol, aoval, mf.make_rdm1()[0], xctype=dfa_type)
-        rho_b = dft.numint.eval_rho(mf.mol, aoval, mf.make_rdm1()[1], xctype=dfa_type)
-        rho = np.array([rho_a, rho_b])
-        fxc = dft.libxc.eval_xc(exchange, rho, spin=1, deriv=2)
-        if correlation is not None:
-            fxc += dft.libxc.eval_xc(correlation, rho, spin=1, deriv=2)
-
-    return fxc[2][0] # (spin, v2rho2)
-
-def eval_fxc_old(mf, exchange, correlation, dfa_type, spin='unpolarized'):
-    '''
-    SOMETHING IS WRONG WITH SPINPOLARIZATION!
-    '''
-
-    if dfa_type == 'LDA':
-        level = 0
-    elif dfa_type == 'GGA':
-        level = 1
-    elif dfa_type == 'mGGA':
-        level = 2
-        raise NotImplementedError('mGGA functional is not implemented yet!')
+    elif dfa_type == "mGGA":
+        raise NotImplementedError("mGGA functional is not implemented yet!")
+    else:
+        raise ValueError(f"Unsupported dfa_type: {dfa_type!r}")
 
     dm = mf.make_rdm1()
     coords = mf.grids.coords
-    inp = {}
-    if spin == 'unpolarized':
-        aoval = dft.numint.eval_ao(mf.mol, coords, deriv=level)
-        rho = dft.numint.eval_rho(mf.mol, aoval, dm, xctype=dfa_type)
-        if dfa_type == 'LDA':
-            inp['rho'] = rho
-        if dfa_type == 'GGA':
-            inp['rho'] = rho[0]
-            inp['sigma'] = rho[1,:]**2 + rho[2,:]**2 + rho[3,:]**2
+    nao = mf.mol.nao_nr()
+    blk = max(4096, min(32768, int(128 * 1024 * 1024 // max(1, nao * (4 if level >= 1 else 1) * 8))))
 
-    if spin == 'polarized':
-        aoval = dft.numint.eval_ao(mf.mol, coords, deriv=level)
-        rho_a = dft.numint.eval_rho(mf.mol, aoval, dm[0], xctype=dfa_type)
-        rho_b = dft.numint.eval_rho(mf.mol, aoval, dm[1], xctype=dfa_type)
-        if dfa_type == 'LDA':
-            inp['rho'] = np.concatenate((rho_a, rho_b))
-        if dfa_type == 'GGA':
-            sigma_aa = rho_a[1]**2 + rho_a[2]**2 + rho_a[3]**2
-            sigma_ab = rho_a[1]*rho_b[1] + rho_a[2]*rho_b[2] + rho_a[3]*rho_b[3]
-            sigma_bb = rho_b[1]**2 + rho_b[2]**2 + rho_b[3]**2
-            inp["rho"] = np.concatenate((rho_a[0], rho_b[0]))
-            inp["sigma"] = np.concatenate((sigma_aa, sigma_ab, sigma_bb))
+    if spin == "unpolarized":
+        out = np.empty(ngrid, dtype=np.float64)
+        for p0 in range(0, ngrid, blk):
+            p1 = min(p0 + blk, ngrid)
+            ao_b = dft.numint.eval_ao(mf.mol, coords[p0:p1], deriv=level)
+            rho = dft.numint.eval_rho(mf.mol, ao_b, dm, xctype=dfa_type)
+            v2 = np.array(dft.libxc.eval_xc(exchange, rho, spin=0, deriv=2)[2][0], copy=True)
+            if correlation is not None:
+                v2 += dft.libxc.eval_xc(correlation, rho, spin=0, deriv=2)[2][0]
+            out[p0:p1] = v2
+        return out
 
-    func = pylibxc.LibXCFunctional(exchange, spin)
-    ret = func.compute(inp, do_exc=False, do_vxc=True, do_fxc=True, do_kxc=False, do_lxc=False)
-    fxc = ret['v2rho2'].flatten()
-    if correlation is not None:
-        func = pylibxc.LibXCFunctional(correlation, spin)
-        ret = func.compute(inp, do_exc=False, do_vxc=True, do_fxc=True, do_kxc=False, do_lxc=False)
-        fxc += ret['v2rho2'].flatten()
-    fxc = fxc  # (spin, v2rho2)
+    if spin == "polarized":
+        out = np.empty((ngrid, 3), dtype=np.float64)
+        for p0 in range(0, ngrid, blk):
+            p1 = min(p0 + blk, ngrid)
+            ao_b = dft.numint.eval_ao(mf.mol, coords[p0:p1], deriv=level)
+            rho_a = dft.numint.eval_rho(mf.mol, ao_b, dm[0], xctype=dfa_type)
+            rho_b = dft.numint.eval_rho(mf.mol, ao_b, dm[1], xctype=dfa_type)
+            rho = np.array([rho_a, rho_b])
+            v2 = np.array(dft.libxc.eval_xc(exchange, rho, spin=1, deriv=2)[2][0], copy=True)
+            if correlation is not None:
+                v2 += dft.libxc.eval_xc(correlation, rho, spin=1, deriv=2)[2][0]
+            out[p0:p1] = v2
+        return out
 
-    return fxc
-
-
+    raise ValueError(f"Unsupported spin argument: {spin!r}")

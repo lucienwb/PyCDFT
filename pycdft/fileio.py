@@ -18,7 +18,7 @@ from pyscf import dft, lib
 import helper
 import aim
 
-def wfn_info(filename, mf, dfa, part):
+def wfn_info(filename, mf, dfa, part, store_aoval='auto', aoval_max_mb=512):
 
     wfntyp = helper.check_wfn_type(mf)
     if wfntyp == 'R':
@@ -50,7 +50,9 @@ def wfn_info(filename, mf, dfa, part):
         raise TypeError("Unknown wavefunction type")
     coords = mf.grids.coords
     weights = mf.grids.weights
-    aoval = dft.numint.eval_ao(mf.mol, coords)
+    aoval_mb = coords.shape[0] * mf.mol.nao_nr() * 8.0 / (1024.0 ** 2)
+    keep_aoval = (store_aoval is True) or (store_aoval == 'auto' and aoval_mb <= aoval_max_mb)
+    aoval = dft.numint.eval_ao(mf.mol, coords) if keep_aoval else None
     wgt = aim.get_aimweights(mf, part)
     natom = mf.mol.natm
     qa = aim.get_aimcharges(mf, coords, weights, wgt)
@@ -58,6 +60,7 @@ def wfn_info(filename, mf, dfa, part):
         print("Atom {} charge is {}".format(i, qa[i]))
     nmo = len(moene_a)
 
+    lib.chkfile.save_mol(mf.mol, filename)
     chkf = h5py.File(filename, "a")
     if 'scf' in chkf:
         del chkf['scf']
@@ -72,7 +75,8 @@ def wfn_info(filename, mf, dfa, part):
 
     chkf.create_dataset("scf/wfntyp", data=wfntyp, dtype=str_dtype)
     chkf.create_dataset("scf/natom", data=natom, dtype=np.int32)
-    chkf.create_dataset("scf/aoval", data=aoval, dtype=np.float64)
+    if aoval is not None:
+        chkf.create_dataset("scf/aoval", data=aoval, dtype=np.float64)
     chkf.create_dataset("scf/coords", data=coords, dtype=np.float64)
     chkf.create_dataset("scf/weights", data=weights, dtype=np.float64)
     chkf.create_dataset("scf/wgt", data=wgt, dtype=np.float64)
@@ -138,7 +142,7 @@ def read_mo_energy(fchname):
     nmo = int(contents[energy_line].strip().split()[5])
     mo_energy_a = np.zeros(nmo)
     # assign the MO energies
-    for i in range(0, (nmo // 5) + 1):
+    for i in range(0, (nmo + 4) // 5):
         tmp = contents[energy_line + 1 + i].strip().split()
         for x in range(5):
             if i * 5 + x >= nmo:
@@ -157,7 +161,7 @@ def read_mo_energy(fchname):
         nmo = int(contents[energy_line].strip().split()[5])
         mo_energy_b = np.zeros(nmo)
         # assign the MO energies
-        for i in range(0, (nmo // 5) + 1):
+        for i in range(0, (nmo + 4) // 5):
             tmp = contents[energy_line + 1 + i].strip().split()
             for x in range(5):
                 if i * 5 + x >= nmo:
