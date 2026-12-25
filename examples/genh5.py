@@ -119,6 +119,7 @@ if got_open != openshell:
     )
 
 # Evaluate the XC kernel, AIM weights and charges, and write the scf/ group.
+# Optional: pass fxc_level='gga' to wfn_info(...) for the full GGA f_xc kernel (default: 'lda').
 # The printed atomic charges are the first thing to check: they should sum to
 # the molecular charge and look chemically sensible.
 wfn_info(h5path, mf, dfa, part=part)

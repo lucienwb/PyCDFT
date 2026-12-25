@@ -687,6 +687,55 @@ def mat_cp_add_epsilon(filename):
     chkf.close()
     return 0
 
+def _mo_xi_ov_and_diag(ao_blk, mocoef, occ, vir, nvar, need_ov=True, need_diag=False, occ_slice=None):
+    """
+    Build Cartesian GGA density-variable tensors `Xi_ov` `(nvar, b, nov_eff)` for
+    `(occ, vir)` pairs and `Xi_diag` `(nvar, b, nmo)` for diagonal MOs `f` on
+    a streamed `deriv=1` AO grid block `ao_blk` `(4, b, nao)`.
+    """
+    b = ao_blk.shape[-2]
+    nao, nmo = mocoef.shape
+    occ_use = occ if occ_slice is None else occ[occ_slice]
+    nocc_u, nvir = len(occ_use), len(vir)
+    nov_u = nocc_u * nvir
+
+    mo_all = lib.dot(np.ascontiguousarray(ao_blk).reshape(4 * b, nao), mocoef).reshape(4, b, nmo)
+    mo0 = mo_all[0]
+    mog = mo_all[1:4]
+    Xi_ov = None
+    if need_ov:
+        if nov_u == 0:
+            Xi_ov = np.zeros((nvar, b, 0), dtype=np.float64)
+        else:
+            Xi_ov = np.empty((nvar, b, nov_u), dtype=np.float64)
+            Co0 = np.ascontiguousarray(mo0[:, occ_use])
+            Cv0 = np.ascontiguousarray(mo0[:, vir])
+            Xi_ov[0] = (Co0[:, :, None] * Cv0[:, None, :]).reshape(b, nov_u)
+            for c in range(3):
+                Cog = np.ascontiguousarray(mog[c][:, occ_use])
+                Cvg = np.ascontiguousarray(mog[c][:, vir])
+                Xi_ov[c + 1] = (
+                    Cog[:, :, None] * Cv0[:, None, :] + Co0[:, :, None] * Cvg[:, None, :]
+                ).reshape(b, nov_u)
+
+    Xi_diag = None
+    if need_diag:
+        Xi_diag = np.empty((nvar, b, nmo), dtype=np.float64)
+        Xi_diag[0] = mo0 * mo0
+        Xi_diag[1:4] = 2.0 * mo0[None, :, :] * mog
+    return Xi_ov, Xi_diag
+
+
+def _scale_xi_left(wf_xy, Xi_left):
+    """
+    Contract `wf_xy` `(nvar, nvar, b)` over left variable `x` with `Xi_left`
+    `(nvar, b, N_left)`, returning `W_left` `(nvar, b, N_left)`.
+    """
+    wf_t = np.ascontiguousarray(wf_xy.transpose(2, 1, 0))
+    xi_t = np.ascontiguousarray(Xi_left.transpose(1, 0, 2))
+    return np.ascontiguousarray(np.matmul(wf_t, xi_t).transpose(1, 0, 2))
+
+
 def add_fxc_aa(filename, mol, coords, aoval_opt, mocoef, fxc, weights, occ, vir, batch, memlimit, spin='aa'):
     if spin not in ('aa', 'bb'):
         raise ValueError("spin must be 'aa' or 'bb'")
@@ -701,9 +750,11 @@ def add_fxc_aa(filename, mol, coords, aoval_opt, mocoef, fxc, weights, occ, vir,
     nov = nocc * nvir
     mat_cp = chkf[f'mat/cp_{spin}']
     npts = coords.shape[0]
-    fw = fxc * weights
+    is_gga = fxc.ndim == 3
+    nvar = int(fxc.shape[0]) if is_gga else 1
+    fw = None if is_gga else (fxc * weights)
 
-    gblk = max(64, min(2048, int(0.35 * memlimit * 1024**2 / max(8, 8 * max(nov, mocoef.shape[1]))),
+    gblk = max(64, min(2048, int(0.35 * memlimit * 1024**2 / max(8, 8 * nvar * max(nov, mocoef.shape[1]))),
                        max(64, npts // max(1, 4 * size))))
     i_blocks = []
     for part in np.array_split(np.arange(nocc), min(size, nocc)):
@@ -719,12 +770,20 @@ def add_fxc_aa(filename, mol, coords, aoval_opt, mocoef, fxc, weights, occ, vir,
             if k % size != rank:
                 continue
             p1 = min(p0 + gblk, npts)
-            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
-            mo_b = lib.dot(ao_b, mocoef)
-            Co_b = np.ascontiguousarray(mo_b[:, occ])
-            Cv_b = np.ascontiguousarray(mo_b[:, vir])
-            A = (Co_b[:, :, None] * Cv_b[:, None, :]).reshape(p1 - p0, nov)
-            lib.dot((A * fw[p0:p1, None]).T, A, alpha=1.0, c=acc, beta=1.0)
+            b = p1 - p0
+            if is_gga:
+                ao_b = dft.numint.eval_ao(mol, coords[p0:p1], deriv=1)
+                Xi_ov, _ = _mo_xi_ov_and_diag(ao_b, mocoef, occ, vir, nvar, need_ov=True, need_diag=False)
+                wf_xy = fxc[:, :, p0:p1] * weights[None, None, p0:p1]
+                W_ov = _scale_xi_left(wf_xy, Xi_ov)
+                lib.dot(W_ov.reshape(nvar * b, nov).T, Xi_ov.reshape(nvar * b, nov), alpha=1.0, c=acc, beta=1.0)
+            else:
+                ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+                mo_b = lib.dot(ao_b, mocoef)
+                Co_b = np.ascontiguousarray(mo_b[:, occ])
+                Cv_b = np.ascontiguousarray(mo_b[:, vir])
+                A = (Co_b[:, :, None] * Cv_b[:, None, :]).reshape(b, nov)
+                lib.dot((A * fw[p0:p1, None]).T, A, alpha=1.0, c=acc, beta=1.0)
         tot = np.empty_like(acc)
         comm.Allreduce(acc, tot, op=MPI.SUM)
         for idx, (i0, i1) in enumerate(i_blocks):
@@ -736,15 +795,25 @@ def add_fxc_aa(filename, mol, coords, aoval_opt, mocoef, fxc, weights, occ, vir,
         for idx, (i0, i1) in enumerate(i_blocks):
             if idx % size != rank:
                 continue
-            acc = np.zeros(((i1 - i0) * nvir, nov), dtype=np.float64)
+            nov_sub = (i1 - i0) * nvir
+            acc = np.zeros((nov_sub, nov), dtype=np.float64)
             for p0 in range(0, npts, gblk):
                 p1 = min(p0 + gblk, npts)
-                ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
-                mo_b = lib.dot(ao_b, mocoef)
-                Co_b = np.ascontiguousarray(mo_b[:, occ])
-                Cv_b = np.ascontiguousarray(mo_b[:, vir])
-                A = (Co_b[:, :, None] * Cv_b[:, None, :]).reshape(p1 - p0, nov)
-                lib.dot((A[:, i0 * nvir:i1 * nvir] * fw[p0:p1, None]).T, A, alpha=1.0, c=acc, beta=1.0)
+                b = p1 - p0
+                if is_gga:
+                    ao_b = dft.numint.eval_ao(mol, coords[p0:p1], deriv=1)
+                    Xi_all, _ = _mo_xi_ov_and_diag(ao_b, mocoef, occ, vir, nvar, need_ov=True, need_diag=False)
+                    Xi_sub = np.ascontiguousarray(Xi_all[:, :, i0 * nvir:i1 * nvir])
+                    wf_xy = fxc[:, :, p0:p1] * weights[None, None, p0:p1]
+                    W_sub = _scale_xi_left(wf_xy, Xi_sub)
+                    lib.dot(W_sub.reshape(nvar * b, nov_sub).T, Xi_all.reshape(nvar * b, nov), alpha=1.0, c=acc, beta=1.0)
+                else:
+                    ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+                    mo_b = lib.dot(ao_b, mocoef)
+                    Co_b = np.ascontiguousarray(mo_b[:, occ])
+                    Cv_b = np.ascontiguousarray(mo_b[:, vir])
+                    A = (Co_b[:, :, None] * Cv_b[:, None, :]).reshape(b, nov)
+                    lib.dot((A[:, i0 * nvir:i1 * nvir] * fw[p0:p1, None]).T, A, alpha=1.0, c=acc, beta=1.0)
             mat_cp[i0:i1, :, :, :] = (mat_cp[i0:i1, :, :, :]
                                       + coef * acc.reshape(i1 - i0, nvir, nocc, nvir))
 
@@ -761,9 +830,11 @@ def add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc, weight
     nov_b = nocc_b * nvir_b
     mat_cp = chkf['mat/cp_ab']
     npts = coords.shape[0]
-    fw = fxc * weights
+    is_gga = fxc.ndim == 3
+    nvar = int(fxc.shape[0]) if is_gga else 1
+    fw = None if is_gga else (fxc * weights)
 
-    gblk = max(64, min(2048, int(0.35 * memlimit * 1024**2 / max(8, 8 * max(nov_a, nov_b, mocoef_a.shape[1]))),
+    gblk = max(64, min(2048, int(0.35 * memlimit * 1024**2 / max(8, 8 * nvar * max(nov_a, nov_b, mocoef_a.shape[1]))),
                        max(64, npts // max(1, 4 * size))))
     i_blocks = []
     for part in np.array_split(np.arange(nocc_a), min(size, nocc_a)):
@@ -779,12 +850,21 @@ def add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc, weight
             if k % size != rank:
                 continue
             p1 = min(p0 + gblk, npts)
-            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
-            mo_a = lib.dot(ao_b, mocoef_a)
-            mo_b = lib.dot(ao_b, mocoef_b)
-            Aa = (mo_a[:, occ_a, None] * mo_a[:, None, vir_a]).reshape(p1 - p0, nov_a)
-            Ab = (mo_b[:, occ_b, None] * mo_b[:, None, vir_b]).reshape(p1 - p0, nov_b)
-            lib.dot((Aa * fw[p0:p1, None]).T, Ab, alpha=1.0, c=acc, beta=1.0)
+            b = p1 - p0
+            if is_gga:
+                ao_b = dft.numint.eval_ao(mol, coords[p0:p1], deriv=1)
+                Xi_a, _ = _mo_xi_ov_and_diag(ao_b, mocoef_a, occ_a, vir_a, nvar, need_ov=True, need_diag=False)
+                Xi_b, _ = _mo_xi_ov_and_diag(ao_b, mocoef_b, occ_b, vir_b, nvar, need_ov=True, need_diag=False)
+                wf_xy = fxc[:, :, p0:p1] * weights[None, None, p0:p1]
+                W_a = _scale_xi_left(wf_xy, Xi_a)
+                lib.dot(W_a.reshape(nvar * b, nov_a).T, Xi_b.reshape(nvar * b, nov_b), alpha=1.0, c=acc, beta=1.0)
+            else:
+                ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+                mo_a = lib.dot(ao_b, mocoef_a)
+                mo_b = lib.dot(ao_b, mocoef_b)
+                Aa = (mo_a[:, occ_a, None] * mo_a[:, None, vir_a]).reshape(b, nov_a)
+                Ab = (mo_b[:, occ_b, None] * mo_b[:, None, vir_b]).reshape(b, nov_b)
+                lib.dot((Aa * fw[p0:p1, None]).T, Ab, alpha=1.0, c=acc, beta=1.0)
         tot = np.empty_like(acc)
         comm.Allreduce(acc, tot, op=MPI.SUM)
         for idx, (i0, i1) in enumerate(i_blocks):
@@ -796,15 +876,25 @@ def add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc, weight
         for idx, (i0, i1) in enumerate(i_blocks):
             if idx % size != rank:
                 continue
-            acc = np.zeros(((i1 - i0) * nvir_a, nov_b), dtype=np.float64)
+            nov_sub = (i1 - i0) * nvir_a
+            acc = np.zeros((nov_sub, nov_b), dtype=np.float64)
             for p0 in range(0, npts, gblk):
                 p1 = min(p0 + gblk, npts)
-                ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
-                mo_a = lib.dot(ao_b, mocoef_a)
-                mo_b = lib.dot(ao_b, mocoef_b)
-                Ai = (mo_a[:, occ_a[i0:i1], None] * mo_a[:, None, vir_a]).reshape(p1 - p0, (i1 - i0) * nvir_a)
-                Ab = (mo_b[:, occ_b, None] * mo_b[:, None, vir_b]).reshape(p1 - p0, nov_b)
-                lib.dot((Ai * fw[p0:p1, None]).T, Ab, alpha=1.0, c=acc, beta=1.0)
+                b = p1 - p0
+                if is_gga:
+                    ao_b = dft.numint.eval_ao(mol, coords[p0:p1], deriv=1)
+                    Xi_ai, _ = _mo_xi_ov_and_diag(ao_b, mocoef_a, occ_a, vir_a, nvar, need_ov=True, need_diag=False, occ_slice=slice(i0, i1))
+                    Xi_b, _ = _mo_xi_ov_and_diag(ao_b, mocoef_b, occ_b, vir_b, nvar, need_ov=True, need_diag=False)
+                    wf_xy = fxc[:, :, p0:p1] * weights[None, None, p0:p1]
+                    W_ai = _scale_xi_left(wf_xy, Xi_ai)
+                    lib.dot(W_ai.reshape(nvar * b, nov_sub).T, Xi_b.reshape(nvar * b, nov_b), alpha=1.0, c=acc, beta=1.0)
+                else:
+                    ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+                    mo_a = lib.dot(ao_b, mocoef_a)
+                    mo_b = lib.dot(ao_b, mocoef_b)
+                    Ai = (mo_a[:, occ_a[i0:i1], None] * mo_a[:, None, vir_a]).reshape(b, nov_sub)
+                    Ab = (mo_b[:, occ_b, None] * mo_b[:, None, vir_b]).reshape(b, nov_b)
+                    lib.dot((Ai * fw[p0:p1, None]).T, Ab, alpha=1.0, c=acc, beta=1.0)
             mat_cp[i0:i1, :, :, :] = (mat_cp[i0:i1, :, :, :]
                                       + 2.0 * acc.reshape(i1 - i0, nvir_a, nocc_b, nvir_b))
 
@@ -823,18 +913,17 @@ def mat_cp_add_fxc(filename, memlimit):
     coords = chkf['scf/coords'][:, :]
     aoval_opt = chkf['scf/aoval'][:, :] if 'aoval' in chkf['scf'] else None
     weights = chkf['scf/weights'][:]
+    fxc = chkf['scf/dfa_fxc'][...]
     if chkf['scf/wfntyp'][()] == b'U':
         occ_b = chkf['scf/occ_b'][()]
         nocc_b = len(occ_b)
         vir_b = chkf['scf/vir_b'][()]
         mocoef_b = chkf['scf/mocoef_b'][:, :]
-        fxc = chkf['scf/dfa_fxc'][:, :]
     else:
         occ_b = None
         nocc_b = None
         vir_b = None
         mocoef_b = None
-        fxc = chkf['scf/dfa_fxc'][:]
     chkf.close()
 
     if not np.any(fxc):
@@ -849,9 +938,13 @@ def mat_cp_add_fxc(filename, memlimit):
     iprint(f"fxc batch_size = {_batch(nocc_a)} / {nocc_a}")
 
     if mocoef_b is not None and nocc_b is not None:
-        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_a, fxc[:, 0], weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
-        add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc[:, 1], weights, occ_a, vir_a, occ_b, vir_b, _batch(nocc_a), memlimit)
-        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_b, fxc[:, 2], weights, occ_b, vir_b, _batch(nocc_b), memlimit, spin='bb')
+        if fxc.ndim == 5:
+            fxc_aa, fxc_ab, fxc_bb = fxc[0, :, 0, :, :], fxc[0, :, 1, :, :], fxc[1, :, 1, :, :]
+        else:
+            fxc_aa, fxc_ab, fxc_bb = fxc[:, 0], fxc[:, 1], fxc[:, 2]
+        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_a, fxc_aa, weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
+        add_fxc_ab(filename, mol, coords, aoval_opt, mocoef_a, mocoef_b, fxc_ab, weights, occ_a, vir_a, occ_b, vir_b, _batch(nocc_a), memlimit)
+        add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_b, fxc_bb, weights, occ_b, vir_b, _batch(nocc_b), memlimit, spin='bb')
     else:
         add_fxc_aa(filename, mol, coords, aoval_opt, mocoef_a, fxc, weights, occ_a, vir_a, _batch(nocc_a), memlimit, spin='aa')
 
@@ -868,24 +961,36 @@ def mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc, mocoef, occ, vir,
     nmo = mocoef.shape[1]
     nocc, nvir = len(occ), len(vir)
     nov = nocc * nvir
+    is_gga = fxc.ndim == 3
+    nvar = int(fxc.shape[0]) if is_gga else 1
 
-    blk = max(64, min(2048, int(0.4 * memlimit * 1024**2 / max(8, 8 * max(nov, nmo))),
+    blk = max(64, min(2048, int(0.4 * memlimit * 1024**2 / max(8, 8 * nvar * max(nov, nmo))),
                       max(64, npts // max(1, 4 * size))))
 
-    Wf = fxc * weights
+    Wf = None if is_gga else (fxc * weights)
     buf_fia = np.zeros((nmo, nov), dtype=np.float64)
     buf_fg = np.zeros((nmo, nmo), dtype=np.float64)
     for k, p0 in enumerate(range(0, npts, blk)):
         if k % size != rank:
             continue
         p1 = min(p0 + blk, npts)
-        ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
-        mo = lib.dot(ao_b, mocoef)
-        F = mo * mo
-        FW = F * Wf[p0:p1, None]
-        pair = (mo[:, occ, None] * mo[:, None, vir]).reshape(p1 - p0, nov)
-        lib.dot(FW.T, pair, alpha=1.0, c=buf_fia, beta=1.0)
-        lib.dot(FW.T, F, alpha=1.0, c=buf_fg, beta=1.0)
+        b = p1 - p0
+        if is_gga:
+            ao_b = dft.numint.eval_ao(mol, coords[p0:p1], deriv=1)
+            Xi_ov, Xi_diag = _mo_xi_ov_and_diag(ao_b, mocoef, occ, vir, nvar, need_ov=True, need_diag=True)
+            wf_xy = fxc[:, :, p0:p1] * weights[None, None, p0:p1]
+            W_diag_2d = _scale_xi_left(wf_xy, Xi_diag).reshape(nvar * b, nmo)
+            if nov > 0:
+                lib.dot(W_diag_2d.T, Xi_ov.reshape(nvar * b, nov), alpha=1.0, c=buf_fia, beta=1.0)
+            lib.dot(W_diag_2d.T, Xi_diag.reshape(nvar * b, nmo), alpha=1.0, c=buf_fg, beta=1.0)
+        else:
+            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+            mo = lib.dot(ao_b, mocoef)
+            F = mo * mo
+            FW = F * Wf[p0:p1, None]
+            pair = (mo[:, occ, None] * mo[:, None, vir]).reshape(b, nov)
+            lib.dot(FW.T, pair, alpha=1.0, c=buf_fia, beta=1.0)
+            lib.dot(FW.T, F, alpha=1.0, c=buf_fg, beta=1.0)
     tot_fia = np.empty_like(buf_fia); tot_fg = np.empty_like(buf_fg)
     comm.Allreduce(buf_fia, tot_fia, op=MPI.SUM)
     comm.Allreduce(buf_fg, tot_fg, op=MPI.SUM)
@@ -894,9 +999,9 @@ def mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc, mocoef, occ, vir,
     mat_eta = chkf[f'mat/eta_{spin}']
     mat_eta_4f = chkf[f'mat/eta_4f_{spin}']
     for f in range(rank, nmo, size):
-        b = tot_fia[f].reshape(nocc, nvir)
-        mat_fukui[f] = mat_fukui[f] + coef * b
-        mat_eta[f] = mat_eta[f] + b
+        b_f = tot_fia[f].reshape(nocc, nvir)
+        mat_fukui[f] = mat_fukui[f] + coef * b_f
+        mat_eta[f] = mat_eta[f] + b_f
         mat_eta_4f[f, :] = mat_eta_4f[f, :] + tot_fg[f]
 
     comm.Barrier()
@@ -917,26 +1022,39 @@ def mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc, mocoef_a, mocoef_
     nmo = mocoef_f.shape[1]
     nocc, nvir = len(occ), len(vir)
     nov = nocc * nvir
+    is_gga = fxc.ndim == 3
+    nvar = int(fxc.shape[0]) if is_gga else 1
 
-    blk = max(64, min(2048, int(0.4 * memlimit * 1024**2 / max(8, 8 * max(nov, nmo))),
+    blk = max(64, min(2048, int(0.4 * memlimit * 1024**2 / max(8, 8 * nvar * max(nov, nmo))),
                       max(64, npts // max(1, 4 * size))))
 
-    Wf = fxc * weights
+    Wf = None if is_gga else (fxc * weights)
     buf_fia = np.zeros((nmo, nov), dtype=np.float64)
     buf_fg = np.zeros((nmo, nmo), dtype=np.float64)
     for k, p0 in enumerate(range(0, npts, blk)):
         if k % size != rank:
             continue
         p1 = min(p0 + blk, npts)
-        ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
-        mf_ = lib.dot(ao_b, mocoef_f)
-        mp_ = lib.dot(ao_b, mocoef_p)
-        F = mf_ * mf_
-        G = mp_ * mp_
-        FW = F * Wf[p0:p1, None]
-        pair = (mp_[:, occ, None] * mp_[:, None, vir]).reshape(p1 - p0, nov)
-        lib.dot(FW.T, pair, alpha=1.0, c=buf_fia, beta=1.0)
-        lib.dot(FW.T, G, alpha=1.0, c=buf_fg, beta=1.0)
+        b = p1 - p0
+        if is_gga:
+            ao_b = dft.numint.eval_ao(mol, coords[p0:p1], deriv=1)
+            _, Xi_diag_f = _mo_xi_ov_and_diag(ao_b, mocoef_f, (), (), nvar, need_ov=False, need_diag=True)
+            Xi_ov_p, Xi_diag_p = _mo_xi_ov_and_diag(ao_b, mocoef_p, occ, vir, nvar, need_ov=True, need_diag=True)
+            wf_xy = fxc[:, :, p0:p1] * weights[None, None, p0:p1]
+            W_diag_2d = _scale_xi_left(wf_xy, Xi_diag_f).reshape(nvar * b, nmo)
+            if nov > 0:
+                lib.dot(W_diag_2d.T, Xi_ov_p.reshape(nvar * b, nov), alpha=1.0, c=buf_fia, beta=1.0)
+            lib.dot(W_diag_2d.T, Xi_diag_p.reshape(nvar * b, nmo), alpha=1.0, c=buf_fg, beta=1.0)
+        else:
+            ao_b = aoval_opt[p0:p1] if aoval_opt is not None else dft.numint.eval_ao(mol, coords[p0:p1], deriv=0)
+            mf_ = lib.dot(ao_b, mocoef_f)
+            mp_ = lib.dot(ao_b, mocoef_p)
+            F = mf_ * mf_
+            G = mp_ * mp_
+            FW = F * Wf[p0:p1, None]
+            pair = (mp_[:, occ, None] * mp_[:, None, vir]).reshape(b, nov)
+            lib.dot(FW.T, pair, alpha=1.0, c=buf_fia, beta=1.0)
+            lib.dot(FW.T, G, alpha=1.0, c=buf_fg, beta=1.0)
     tot_fia = np.empty_like(buf_fia); tot_fg = np.empty_like(buf_fg)
     comm.Allreduce(buf_fia, tot_fia, op=MPI.SUM)
     comm.Allreduce(buf_fg, tot_fg, op=MPI.SUM)
@@ -945,9 +1063,9 @@ def mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc, mocoef_a, mocoef_
     mat_eta = chkf[f'mat/eta_{spin}']
     mat_eta_4f = chkf[f'mat/eta_4f_{spin}']
     for f in range(rank, nmo, size):
-        b = tot_fia[f].reshape(nocc, nvir)
-        mat_fukui[f] = mat_fukui[f] + 2.0 * b
-        mat_eta[f] = mat_eta[f] + b
+        b_f = tot_fia[f].reshape(nocc, nvir)
+        mat_fukui[f] = mat_fukui[f] + 2.0 * b_f
+        mat_eta[f] = mat_eta[f] + b_f
         mat_eta_4f[f, :] = mat_eta_4f[f, :] + tot_fg[f]
 
     comm.Barrier()
@@ -1033,18 +1151,17 @@ def mat_orbs(filename, memlimit):
         vir_a = chkf['scf/vir_a'][()]
         mocoef_a = chkf['scf/mocoef_a'][:, :]
         degmo_a = chkf['scf/degmo_a'][:]
+        fxc = chkf['scf/dfa_fxc'][...]
         if chkf['scf/wfntyp'][()] == b'U':
             occ_b = chkf['scf/occ_b'][()]
             vir_b = chkf['scf/vir_b'][()]
             mocoef_b = chkf['scf/mocoef_b'][:, :]
             degmo_b = chkf['scf/degmo_b'][:]
-            fxc = chkf['scf/dfa_fxc'][:, :]
         else:
             occ_b = None
             vir_b = None
             mocoef_b = None
             degmo_b = None
-            fxc = chkf['scf/dfa_fxc'][:]
         coef = 2 if 'pqrs_ab' in chkf['mat'] else 4
     comm.Barrier()
 
@@ -1137,13 +1254,19 @@ def mat_orbs(filename, memlimit):
     if np.any(fxc):
         t0_sub = time.time()
         if mocoef_b is not None and occ_b is not None:
-            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc[:, 0], mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')
+            if fxc.ndim == 5:
+                fxc_aa, fxc_ab, fxc_ba, fxc_bb = (
+                    fxc[0, :, 0, :, :], fxc[0, :, 1, :, :], fxc[1, :, 0, :, :], fxc[1, :, 1, :, :]
+                )
+            else:
+                fxc_aa, fxc_ab, fxc_ba, fxc_bb = fxc[:, 0], fxc[:, 1], fxc[:, 1], fxc[:, 2]
+            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc_aa, mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')
             tprint('  mat_orbs: add_fxc aa', t0_sub); t0_sub = time.time()
-            mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc[:, 1], mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ab')
+            mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc_ab, mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ab')
             tprint('  mat_orbs: add_fxc ab', t0_sub); t0_sub = time.time()
-            mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc[:, 1], mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ba')
+            mat_orbs_add_fxc_ab(filename, mol, coords, aoval_opt, fxc_ba, mocoef_a, mocoef_b, occ_a, vir_a, occ_b, vir_b, weights, memlimit, spin='ba')
             tprint('  mat_orbs: add_fxc ba', t0_sub); t0_sub = time.time()
-            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc[:, 2], mocoef_b, occ_b, vir_b, weights, memlimit, spin='bb')
+            mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc_bb, mocoef_b, occ_b, vir_b, weights, memlimit, spin='bb')
             tprint('  mat_orbs: add_fxc bb', t0_sub)
         else:
             mat_orbs_add_fxc_aa(filename, mol, coords, aoval_opt, fxc, mocoef_a, occ_a, vir_a, weights, memlimit, spin='aa')

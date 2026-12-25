@@ -8,7 +8,7 @@ PyCDFT computes CDFT reactivity descriptors and their orbital and matrix general
 - Real-space descriptors exported as Gaussian cube files (VMD, GaussView, Avogadro)
 - Closed-shell, spin-unrestricted, and broken-symmetry ΔSCF references
 - Hirshfeld (built-in) and MBIS atoms-in-molecules partitioning
-- LDA, GGA and hybrid functionals via Libxc — the response kernel is currently evaluated at the LDA level
+- LDA, GGA and global hybrid functionals via Libxc — supports both the default LDA-level and full GGA exchange–correlation response kernels (`fxc_level='lda'` or `'gga'`)
 
 ## Installation
 

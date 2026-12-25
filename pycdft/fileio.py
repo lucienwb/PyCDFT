@@ -18,7 +18,7 @@ from pyscf import dft, lib
 import helper
 import aim
 
-def wfn_info(filename, mf, dfa, part, store_aoval='auto', aoval_max_mb=512):
+def wfn_info(filename, mf, dfa, part, store_aoval='auto', aoval_max_mb=512, fxc_level='lda'):
 
     wfntyp = helper.check_wfn_type(mf)
     if wfntyp == 'R':
@@ -32,7 +32,7 @@ def wfn_info(filename, mf, dfa, part, store_aoval='auto', aoval_max_mb=512):
         vir_a = np.where(moocc_a == 0.0)[0]
         occ_b = vir_b = None
         degmo_a = helper.get_degeneracy(moene_a)
-        fxc = helper.eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin="unpolarized")
+        fxc = helper.eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin="unpolarized", fxc_level=fxc_level)
     elif wfntyp == 'U':
         moene_a, moene_b = mf.mo_energy
         mocoef_a, mocoef_b = mf.mo_coeff
@@ -43,7 +43,7 @@ def wfn_info(filename, mf, dfa, part, store_aoval='auto', aoval_max_mb=512):
         vir_b = np.where(moocc_b == 0.0)[0]
         degmo_a = helper.get_degeneracy(moene_a)
         degmo_b = helper.get_degeneracy(moene_b)
-        fxc = helper.eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin="polarized")
+        fxc = helper.eval_fxc(mf, dfa[0], dfa[1], dfa[2], spin="polarized", fxc_level=fxc_level)
     elif wfntyp == 'RO':
         raise NotImplementedError("CDFT evaluation for RO wavefunction not implemented")
     else:
@@ -91,7 +91,8 @@ def wfn_info(filename, mf, dfa, part, store_aoval='auto', aoval_max_mb=512):
     chkf.create_dataset("scf/dfa_xc", data=dfa[0] if dfa[1] is None else dfa[:2], dtype=str_dtype)
     chkf.create_dataset("scf/dfa_type", data=dfa[2], dtype=str_dtype)
     chkf.create_dataset("scf/dfa_xx", data=dfa[3], dtype=np.float64)
-    chkf.create_dataset("scf/dfa_fxc", data=fxc, dtype=np.float64) # LDA
+    chkf.create_dataset("scf/dfa_fxc", data=fxc, dtype=np.float64)
+    chkf.create_dataset("scf/dfa_fxc_level", data=str(fxc_level).strip().lower(), dtype=str_dtype)
     
     if occ_b is not None and vir_b is not None:
         chkf.create_dataset("scf/mocoef_b", data=mocoef_b, dtype=np.float64)
